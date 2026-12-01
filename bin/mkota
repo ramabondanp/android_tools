@@ -40,21 +40,27 @@ readonly -a FIRMWARES=(
 )
 
 # ---------------------------------------------------------------------------
-# Colour definitions (disabled automatically when not attached to a TTY)
+# Colour definitions (enabled per stream only when attached to a TTY)
 # ---------------------------------------------------------------------------
-RED=''
-GREEN=''
-YELLOW=''
-BLUE=''
-NC=''
+STDOUT_GREEN=''
+STDOUT_BLUE=''
+STDOUT_NC=''
+STDERR_YELLOW=''
+STDERR_RED=''
+STDERR_NC=''
 
 init_colors() {
-    if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
-        RED='\033[0;31m'
-        GREEN='\033[0;32m'
-        YELLOW='\033[1;33m'
-        BLUE='\033[0;34m'
-        NC='\033[0m'
+    if [[ -z "${NO_COLOR:-}" ]]; then
+        if [[ -t 1 ]]; then
+            STDOUT_GREEN='\033[0;32m'
+            STDOUT_BLUE='\033[0;34m'
+            STDOUT_NC='\033[0m'
+        fi
+        if [[ -t 2 ]]; then
+            STDERR_YELLOW='\033[1;33m'
+            STDERR_RED='\033[0;31m'
+            STDERR_NC='\033[0m'
+        fi
     fi
 }
 
@@ -81,7 +87,7 @@ FIRMWARE=""
 CODENAME=""
 PRINT_UPDATE_BINARY=0
 
-WORK_DIR=""
+WORK_DIR="${WORK_DIR:-}"
 STAGE_DIR=""
 ZSTD_BIN=""
 
@@ -103,10 +109,10 @@ log() {
     local level="$1"
     local message="$2"
     case "$level" in
-        INFO)    printf '%b %s\n' "${BLUE}[INFO]${NC}" "$message" ;;
-        SUCCESS) printf '%b %s\n' "${GREEN}[SUCCESS]${NC}" "$message" ;;
-        WARNING) printf '%b %s\n' "${YELLOW}[WARNING]${NC}" "$message" >&2 ;;
-        ERROR)   printf '%b %s\n' "${RED}[ERROR]${NC}" "$message" >&2 ;;
+        INFO)    printf '%b %s\n' "${STDOUT_BLUE}[INFO]${STDOUT_NC}" "$message" ;;
+        SUCCESS) printf '%b %s\n' "${STDOUT_GREEN}[SUCCESS]${STDOUT_NC}" "$message" ;;
+        WARNING) printf '%b %s\n' "${STDERR_YELLOW}[WARNING]${STDERR_NC}" "$message" >&2 ;;
+        ERROR)   printf '%b %s\n' "${STDERR_RED}[ERROR]${STDERR_NC}" "$message" >&2 ;;
     esac
 }
 
@@ -204,30 +210,33 @@ parse_options() {
                 shift
                 ;;
             --device)
-                [[ $# -ge 2 ]] || die "--device requires a value"
+                [[ $# -ge 2 && -n "$2" ]] || die "--device requires a non-empty value"
                 CLI_DEVICE="$2"
                 shift 2
                 ;;
             --device=*)
                 CLI_DEVICE="${1#*=}"
+                [[ -n "$CLI_DEVICE" ]] || die "--device requires a non-empty value"
                 shift
                 ;;
             --firmware)
-                [[ $# -ge 2 ]] || die "--firmware requires a value"
+                [[ $# -ge 2 && -n "$2" ]] || die "--firmware requires a non-empty value"
                 CLI_FIRMWARE="$2"
                 shift 2
                 ;;
             --firmware=*)
                 CLI_FIRMWARE="${1#*=}"
+                [[ -n "$CLI_FIRMWARE" ]] || die "--firmware requires a non-empty value"
                 shift
                 ;;
             --codename)
-                [[ $# -ge 2 ]] || die "--codename requires a value"
+                [[ $# -ge 2 && -n "$2" ]] || die "--codename requires a non-empty value"
                 CLI_CODENAME="$2"
                 shift 2
                 ;;
             --codename=*)
                 CLI_CODENAME="${1#*=}"
+                [[ -n "$CLI_CODENAME" ]] || die "--codename requires a non-empty value"
                 shift
                 ;;
             --print-update-binary)
@@ -415,15 +424,17 @@ _emit_unmount_partitions() {
     done
 
     printf 'unmountPartitions() {\n'
-    printf '    umount'
+    printf '    for mp in'
     local i
     for (( i = 0; i < ${#mount_points[@]}; i++ )); do
-        if (( i > 0 && i % 8 == 0 )); then
-            printf ' \\\n          '
+        if (( i > 0 && i % 6 == 0 )); then
+            printf ' \\\n             '
         fi
         printf ' %s' "${mount_points[i]}"
     done
-    printf ' 2>/dev/null || true\n'
+    printf '; do\n'
+    printf '        umount "$mp" 2>/dev/null || true\n'
+    printf '    done\n'
     printf '}\n'
 }
 
@@ -447,6 +458,11 @@ flash_partition() {
     dest="$2"
     msg="${3:-}"
 
+    if [ ! -b "$dest" ]; then
+        ui_print "Error: Target block device $dest not found"
+        exit 1
+    fi
+
     if [ "$#" -lt 3 ]; then
         partition_name="${dest##*/}"
         ui_print "- Flashing partition $partition_name"
@@ -465,6 +481,11 @@ flash_partition_zstd() {
     src="$1"
     dest="$2"
     partition_name="${dest##*/}"
+
+    if [ ! -b "$dest" ]; then
+        ui_print "Error: Target block device $dest not found"
+        exit 1
+    fi
 
     ui_print "- Flashing partition $partition_name"
     unzip -p "$ZIPFILE" "$src" | /tmp/META-INF/zstd -c -d >"$dest" || {
@@ -629,6 +650,10 @@ unmountPartitions
 
 ui_print " "
 SLOT=$(getprop ro.boot.slot_suffix)
+if [ -z "$SLOT" ]; then
+    raw_slot=$(getprop ro.boot.slot)
+    [ -n "$raw_slot" ] && SLOT="_${raw_slot}"
+fi
 ui_print "Checking boot slot... ${SLOT}"
 
 # Remap
@@ -704,23 +729,40 @@ emit_update_binary() {
 # ---------------------------------------------------------------------------
 # Staging & build pipeline
 # ---------------------------------------------------------------------------
+print_box_banner() {
+    local color="$1"
+    shift
+    local -a lines=("$@")
+    local width=44
+    local line border
+
+    for line in "${lines[@]}"; do
+        (( ${#line} + 4 > width )) && width=$(( ${#line} + 4 ))
+    done
+
+    printf -v border '%*s' "$width" ''
+    border="${border// /═}"
+
+    printf '\n%b' "$color"
+    printf '╔%s╗\n' "$border"
+    for line in "${lines[@]}"; do
+        printf '║  %-*s  ║\n' $(( width - 4 )) "$line"
+    done
+    printf '╚%s╝\n' "$border"
+    printf '%b\n' "$STDOUT_NC"
+}
+
 print_start_banner() {
-    printf '\n%b' "$BLUE"
-    printf '╔═════════════════════════════════════════════════════════╗\n'
-    printf '║    Flashable ROM Creation Process Started               ║\n'
-    printf '║    Device: %s\n' "$DEVICE"
-    printf '║    Firmware: %s\n' "$FIRMWARE"
-    printf '║    AutoScript by ramabondanp                            ║\n'
-    printf '╚═════════════════════════════════════════════════════════╝\n'
-    printf '%b\n' "$NC"
+    print_box_banner "$STDOUT_BLUE" \
+        "Flashable ROM Creation Process Started" \
+        "Device  : ${DEVICE}" \
+        "Firmware: ${FIRMWARE}" \
+        "AutoScript by ramabondanp"
 }
 
 print_completion_banner() {
-    printf '\n%b' "$GREEN"
-    printf '╔════════════════════════════════════════════╗\n'
-    printf '║  Flashable ROM Creation Process Completed  ║\n'
-    printf '╚════════════════════════════════════════════╝\n'
-    printf '%b\n' "$NC"
+    print_box_banner "$STDOUT_GREEN" \
+        "Flashable ROM Creation Process Completed"
 }
 
 # Create a private staging subdirectory inside the caller-supplied tmp_dir so
@@ -752,6 +794,7 @@ stage_update_binary() {
     mkdir -p -- "$script_dir" || die "Failed to create script folder: $script_dir"
     log "INFO" "Generating update-binary"
     emit_update_binary > "$script_file"
+    chmod 0755 "$script_file" || die "Failed to set permissions on update-binary"
 }
 
 stage_zstd_binary() {
@@ -765,18 +808,6 @@ stage_zstd_binary() {
     chmod 0755 "$zstd_dest"           || die "Failed to set permissions on zstd binary"
 }
 
-compress_partition() {
-    local work_dir="$1"
-    local stage_dir="$2"
-    local partition="$3"
-
-    log "INFO" "Processing ${partition}.img"
-    if ! "$ZSTD_BIN" -T0 -q "${work_dir}/${partition}.img" -o "${stage_dir}/${partition}.img.zst"; then
-        log "ERROR" "Failed to convert ${partition}.img"
-        return 1
-    fi
-}
-
 start_super_compression() {
     local work_dir="$1"
     local stage_dir="$2"
@@ -785,10 +816,20 @@ start_super_compression() {
 
     log "INFO" "Converting and compressing partition images"
     (
-        trap - EXIT INT TERM
+        local zstd_pid=""
+        trap - EXIT INT
+        trap '[[ -n "$zstd_pid" ]] && kill "$zstd_pid" 2>/dev/null || true; exit 143' TERM
+
         local partition
         for partition in "${FOUND_SUPER_PARTITIONS[@]}"; do
-            compress_partition "$work_dir" "$stage_dir" "$partition" || exit 1
+            log "INFO" "Processing ${partition}.img"
+            "$ZSTD_BIN" -T0 -q "${work_dir}/${partition}.img" -o "${stage_dir}/${partition}.img.zst" &
+            zstd_pid=$!
+            if ! wait "$zstd_pid"; then
+                log "ERROR" "Failed to convert ${partition}.img"
+                exit 1
+            fi
+            zstd_pid=""
         done
     ) &
     BACKGROUND_PIDS+=("$!")
@@ -829,17 +870,22 @@ stage_image_group() {
 create_rom_zip() {
     local stage_dir="$1"
     local output_zip="$2"
+    local tmp_zip="${output_zip}.tmp"
 
     log "INFO" "Creating final ROM zip"
-    rm -f -- "$output_zip"
-    (cd -- "$stage_dir" && zip -r -n .zst "$output_zip" .) \
+    rm -f -- "$tmp_zip"
+    CLEANUP_FILES+=("$tmp_zip")
+    (cd -- "$stage_dir" && zip -r -n .zst "$tmp_zip" .) \
         || die "Failed to create ROM zip"
+    mv -f -- "$tmp_zip" "$output_zip" \
+        || die "Failed to finalize ROM zip: $output_zip"
 }
 
 # ---------------------------------------------------------------------------
 # Entry commands
 # ---------------------------------------------------------------------------
 print_update_binary() {
+    [[ $# -le 2 ]] || die "Too many arguments for --print-update-binary"
     WORK_DIR="${1:-${WORK_DIR:-}}"
     [[ -n "$WORK_DIR" ]] || die "WORK_DIR must be provided via argument or environment variable"
     WORK_DIR="$(resolve_directory "$WORK_DIR")"
@@ -849,11 +895,13 @@ print_update_binary() {
 }
 
 build_rom() {
+    [[ $# -le 2 ]] || die "Too many arguments. Usage: ${SCRIPT_NAME} [options] <work_dir> <tmp_dir>"
     WORK_DIR="${1:-${WORK_DIR:-}}"
     local tmp_dir="${2:-${TMP_DIR:-}}"
 
     [[ -n "$WORK_DIR" ]] || die "WORK_DIR must be provided via argument or environment variable"
     [[ -n "$tmp_dir" ]]  || die "TMP_DIR must be provided via argument or environment variable"
+    [[ "$FIRMWARE" != */* ]] || die "FIRMWARE must not contain '/': $FIRMWARE"
 
     WORK_DIR="$(resolve_directory "$WORK_DIR")"
 
