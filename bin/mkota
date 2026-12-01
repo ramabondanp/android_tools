@@ -73,10 +73,12 @@ init_colors() {
 ENV_DEVICE_OVERRIDE="${MKOTA_DEVICE:-}"
 ENV_FIRMWARE_OVERRIDE="${MKOTA_FIRMWARE:-}"
 ENV_CODENAME_OVERRIDE="${MKOTA_CODENAME:-}"
+ENV_VERIFY_OVERRIDE="${MKOTA_VERIFY:-}"
 
 CLI_DEVICE=""
 CLI_FIRMWARE=""
 CLI_CODENAME=""
+CLI_VERIFY=""
 
 CONFIG_FILE="${MKOTA_CONFIG:-}"
 CONFIG_FILE_EXPLICIT=0
@@ -85,6 +87,7 @@ ACTIVE_CONFIG_FILE=""
 DEVICE=""
 FIRMWARE=""
 CODENAME=""
+VERIFY=""
 PRINT_UPDATE_BINARY=0
 
 WORK_DIR="${WORK_DIR:-}"
@@ -93,9 +96,12 @@ ZSTD_BIN=""
 
 declare -a POSITIONAL_ARGS=()
 declare -a FOUND_FIRMWARES=()
+declare -a FOUND_FIRMWARE_VERIFY_SPECS=()
 declare -a FOUND_SYSTEMS=()
+declare -a FOUND_SYSTEM_VERIFY_SPECS=()
 declare -a FOUND_SUPER_PARTITIONS=()
 declare -a FOUND_SUPER_SPECS=()
+declare -a FOUND_SUPER_VERIFY_SPECS=()
 
 declare -a BACKGROUND_PIDS=()
 declare -a CLEANUP_DIRS=()
@@ -177,6 +183,7 @@ Options:
   --device <value>   Override device name for this invocation.
   --firmware <value> Override firmware version for this invocation.
   --codename <value> Override device codename for this invocation.
+  --verify <mode>    Post-flash verification mode: critical (default), all, or none.
   --print-update-binary [work_dir] [tmp_dir]
                      Print the generated update-binary script to stdout.
   -h, --help         Show this message.
@@ -185,6 +192,7 @@ Environment overrides:
   MKOTA_DEVICE       Override device name.
   MKOTA_FIRMWARE     Override firmware version.
   MKOTA_CODENAME     Override device codename.
+  MKOTA_VERIFY       Override verification mode (critical, all, none).
   MKOTA_CONFIG       Default configuration file path.
 EOF
 }
@@ -239,6 +247,16 @@ parse_options() {
                 [[ -n "$CLI_CODENAME" ]] || die "--codename requires a non-empty value"
                 shift
                 ;;
+            --verify)
+                [[ $# -ge 2 && -n "$2" ]] || die "--verify requires a mode (critical, all, or none)"
+                CLI_VERIFY="$2"
+                shift 2
+                ;;
+            --verify=*)
+                CLI_VERIFY="${1#*=}"
+                [[ -n "$CLI_VERIFY" ]] || die "--verify requires a mode (critical, all, or none)"
+                shift
+                ;;
             --print-update-binary)
                 PRINT_UPDATE_BINARY=1
                 shift
@@ -270,6 +288,7 @@ load_configuration_file() {
     DEVICE=""
     FIRMWARE=""
     CODENAME=""
+    VERIFY=""
     ACTIVE_CONFIG_FILE=""
 
     if [[ -n "$CONFIG_FILE" ]] || (( CONFIG_FILE_EXPLICIT )); then
@@ -306,11 +325,20 @@ apply_configuration_overrides() {
     [[ -n "$ENV_DEVICE_OVERRIDE" ]]   && DEVICE="$ENV_DEVICE_OVERRIDE"
     [[ -n "$ENV_FIRMWARE_OVERRIDE" ]] && FIRMWARE="$ENV_FIRMWARE_OVERRIDE"
     [[ -n "$ENV_CODENAME_OVERRIDE" ]] && CODENAME="$ENV_CODENAME_OVERRIDE"
+    [[ -n "$ENV_VERIFY_OVERRIDE" ]]   && VERIFY="$ENV_VERIFY_OVERRIDE"
 
     # CLI flags (highest priority)
     [[ -n "$CLI_DEVICE" ]]   && DEVICE="$CLI_DEVICE"
     [[ -n "$CLI_FIRMWARE" ]] && FIRMWARE="$CLI_FIRMWARE"
     [[ -n "$CLI_CODENAME" ]] && CODENAME="$CLI_CODENAME"
+    [[ -n "$CLI_VERIFY" ]]   && VERIFY="$CLI_VERIFY"
+
+    # Default post-flash verification mode
+    VERIFY="${VERIFY:-critical}"
+    case "$VERIFY" in
+        critical|all|none) ;;
+        *) die "Invalid VERIFY mode '$VERIFY'. Expected one of: critical, all, none." ;;
+    esac
 
     if [[ -n "$ACTIVE_CONFIG_FILE" ]] && (( ! PRINT_UPDATE_BINARY )); then
         log "INFO" "Loaded configuration from $ACTIVE_CONFIG_FILE"
@@ -333,6 +361,17 @@ resolve_directory() {
 get_file_size() {
     stat -c %s "$1" 2>/dev/null || stat -f %z "$1" 2>/dev/null \
         || die "Failed to determine file size for: $1"
+}
+
+get_file_sha256() {
+    local file="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum -- "$file" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 -- "$file" | awk '{print $1}'
+    else
+        die "sha256sum (or shasum) is required for --verify=${VERIFY}"
+    fi
 }
 
 # Escape a value for safe interpolation inside a double-quoted POSIX sh string.
@@ -362,6 +401,11 @@ check_dependencies() {
             || die "$dep is required but not installed. Please install it and try again."
     done
 
+    if [[ "$VERIFY" != "none" ]]; then
+        command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 \
+            || die "sha256sum (or shasum) is required for --verify=${VERIFY}."
+    fi
+
     if command -v zstd >/dev/null 2>&1; then
         ZSTD_BIN="zstd"
     elif [[ -x "${SCRIPT_DIR}/zstd" ]]; then
@@ -377,9 +421,12 @@ discover_images() {
     local name img_path size
 
     FOUND_FIRMWARES=()
+    FOUND_FIRMWARE_VERIFY_SPECS=()
     FOUND_SYSTEMS=()
+    FOUND_SYSTEM_VERIFY_SPECS=()
     FOUND_SUPER_PARTITIONS=()
     FOUND_SUPER_SPECS=()
+    FOUND_SUPER_VERIFY_SPECS=()
 
     for name in "${FIRMWARES[@]}"; do
         [[ -f "${work_dir}/${name}.img" ]] && FOUND_FIRMWARES+=("$name")
@@ -397,6 +444,40 @@ discover_images() {
             FOUND_SUPER_SPECS+=("${name}:${size}")
         fi
     done
+}
+
+# Compute SHA-256 checksums for images that will be verified on-device.
+collect_verification_hashes() {
+    local work_dir="$1"
+    [[ "$VERIFY" != "none" ]] || return 0
+
+    if (( ! PRINT_UPDATE_BINARY )); then
+        log "INFO" "Computing SHA-256 checksums for post-flash verification (${VERIFY})"
+    fi
+
+    local name img_path size sha
+    for name in "${FOUND_FIRMWARES[@]}"; do
+        img_path="${work_dir}/${name}.img"
+        size="$(get_file_size "$img_path")"
+        sha="$(get_file_sha256 "$img_path")"
+        FOUND_FIRMWARE_VERIFY_SPECS+=("${name}:${size}:${sha}")
+    done
+
+    for name in "${FOUND_SYSTEMS[@]}"; do
+        img_path="${work_dir}/${name}.img"
+        size="$(get_file_size "$img_path")"
+        sha="$(get_file_sha256 "$img_path")"
+        FOUND_SYSTEM_VERIFY_SPECS+=("${name}:${size}:${sha}")
+    done
+
+    if [[ "$VERIFY" == "all" ]]; then
+        for name in "${FOUND_SUPER_PARTITIONS[@]}"; do
+            img_path="${work_dir}/${name}.img"
+            size="$(get_file_size "$img_path")"
+            sha="$(get_file_sha256 "$img_path")"
+            FOUND_SUPER_VERIFY_SPECS+=("${name}:${size}:${sha}")
+        done
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -631,8 +712,101 @@ process_partitions_for_slot() {
         manage_logical_partition "$operation" "$partition" "" "$slot"
     done
 }
+EOF
+
+    _emit_verification_helpers
+
+    cat <<'EOF'
 
 ui_print " "
+EOF
+}
+
+_emit_verification_helpers() {
+    [[ "$VERIFY" != "none" ]] || return 0
+
+    cat <<'EOF'
+
+hash_device_bytes() {
+    target="$1"
+    size="$2"
+
+    if head -c 1 /dev/zero >/dev/null 2>&1; then
+        head -c "$size" "$target" | sha256sum | cut -d ' ' -f 1
+        return
+    fi
+
+    # Fallback for minimal BusyBox builds without head -c
+    bs=1048576
+    full=$((size / bs))
+    rem=$((size % bs))
+    k4=$((rem / 4096))
+    tail_bytes=$((rem % 4096))
+    {
+        [ "$full" -gt 0 ] && dd if="$target" bs="$bs" count="$full" 2>/dev/null
+        [ "$k4" -gt 0 ] && dd if="$target" bs=4096 skip=$((full * 256)) count="$k4" 2>/dev/null
+        [ "$tail_bytes" -gt 0 ] && dd if="$target" bs=1 skip=$((full * bs + k4 * 4096)) count="$tail_bytes" 2>/dev/null
+    } | sha256sum | cut -d ' ' -f 1
+}
+
+verify_partition_sha256() {
+    dest="$1"
+    size="$2"
+    expected="$3"
+    partition_name="${dest##*/}"
+
+    if ! wait_for_block_device "$dest"; then
+        ui_print "Error: Target block device $dest not found during verification"
+        exit 1
+    fi
+
+    if ! command -v sha256sum >/dev/null 2>&1; then
+        ui_print "- Warning: sha256sum not found in recovery, skipping hash check for $partition_name"
+        return 0
+    fi
+
+    if command -v blockdev >/dev/null 2>&1; then
+        blockdev --flushbufs "$dest" 2>/dev/null || true
+    fi
+
+    actual=$(hash_device_bytes "$dest" "$size")
+    if [ "$actual" != "$expected" ]; then
+        ui_print "Error: Post-flash SHA-256 mismatch on $partition_name"
+        ui_print "  Expected: $expected"
+        ui_print "  Actual  : $actual"
+        exit 1
+    fi
+    ui_print "- Verified $partition_name (SHA-256 OK)"
+}
+
+verify_partition_both_slots() {
+    base_name="$1"
+    size="$2"
+    expected="$3"
+
+    verify_partition_sha256 "/dev/block/by-name/${base_name}_a" "$size" "$expected"
+    verify_partition_sha256 "/dev/block/by-name/${base_name}_b" "$size" "$expected"
+}
+
+verify_super_sanity() {
+    dest="$1"
+    expected_size="$2"
+    partition_name="${dest##*/}"
+
+    if ! wait_for_block_device "$dest"; then
+        ui_print "Error: Super partition $partition_name not mapped after flashing ($dest)"
+        exit 1
+    fi
+
+    if command -v blockdev >/dev/null 2>&1; then
+        actual_size=$(blockdev --getsize64 "$dest" 2>/dev/null || echo "")
+        if [ -n "$actual_size" ] && [ "$actual_size" -lt "$expected_size" ]; then
+            ui_print "Error: Super partition $partition_name size mismatch (device: $actual_size < image: $expected_size)"
+            exit 1
+        fi
+    fi
+    ui_print "- Verified $partition_name (mapped, size OK)"
+}
 EOF
 }
 
@@ -738,12 +912,52 @@ _emit_system_and_super_flashing() {
     fi
 }
 
+_emit_post_flash_verification() {
+    [[ "$VERIFY" != "none" ]] || return 0
+    (( ${#FOUND_FIRMWARE_VERIFY_SPECS[@]} + ${#FOUND_SYSTEM_VERIFY_SPECS[@]} + ${#FOUND_SUPER_PARTITIONS[@]} > 0 )) || return 0
+
+    cat <<'EOF'
+
+# Post-flash verification
+ui_print " "
+ui_print "Verifying flashed partitions..."
+sync
+echo 3 >/proc/sys/vm/drop_caches 2>/dev/null || true
+EOF
+
+    local spec name rest size sha
+    for spec in "${FOUND_FIRMWARE_VERIFY_SPECS[@]}" "${FOUND_SYSTEM_VERIFY_SPECS[@]}"; do
+        name="${spec%%:*}"
+        rest="${spec#*:}"
+        size="${rest%%:*}"
+        sha="${rest#*:}"
+        printf 'verify_partition_both_slots "%s" "%s" "%s"\n' "$name" "$size" "$sha"
+    done
+
+    if [[ "$VERIFY" == "all" ]]; then
+        for spec in "${FOUND_SUPER_VERIFY_SPECS[@]}"; do
+            name="${spec%%:*}"
+            rest="${spec#*:}"
+            size="${rest%%:*}"
+            sha="${rest#*:}"
+            printf 'verify_partition_sha256 "/dev/block/mapper/%s$SLOT" "%s" "%s"\n' "$name" "$size" "$sha"
+        done
+    else
+        for spec in "${FOUND_SUPER_SPECS[@]}"; do
+            name="${spec%%:*}"
+            size="${spec#*:}"
+            printf 'verify_super_sanity "/dev/block/mapper/%s$SLOT" "%s"\n' "$name" "$size"
+        done
+    fi
+}
+
 emit_update_binary() {
     _emit_update_binary_header
     _emit_update_binary_banner
     _emit_update_binary_preamble
     _emit_firmware_flashing
     _emit_system_and_super_flashing
+    _emit_post_flash_verification
     cat <<'EOF'
 
 sync
@@ -783,6 +997,7 @@ print_start_banner() {
         "Flashable ROM Creation Process Started" \
         "Device  : ${DEVICE}" \
         "Firmware: ${FIRMWARE}" \
+        "Verify  : ${VERIFY}" \
         "AutoScript by ramabondanp"
 }
 
@@ -917,6 +1132,7 @@ print_update_binary() {
     WORK_DIR="$(resolve_directory "$WORK_DIR")"
 
     discover_images "$WORK_DIR"
+    collect_verification_hashes "$WORK_DIR"
     emit_update_binary
 }
 
@@ -941,8 +1157,9 @@ build_rom() {
     print_start_banner
 
     prepare_staging_dir "$tmp_dir"
-    stage_update_binary "$STAGE_DIR"
     start_super_compression "$WORK_DIR" "$STAGE_DIR"
+    collect_verification_hashes "$WORK_DIR"
+    stage_update_binary "$STAGE_DIR"
     stage_zstd_binary "$STAGE_DIR"
     stage_image_group "firmware images" "$WORK_DIR" "${STAGE_DIR}/firmware" "${FIRMWARES[@]}"
     stage_image_group "system images" "$WORK_DIR" "$STAGE_DIR" "${SYSTEMS[@]}"

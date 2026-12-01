@@ -136,6 +136,7 @@ mkota /path/to/images /tmp/mkota
 
 Additional `mkota` options:
 
+- Control post-flash verification with `--verify critical|all|none` (default: `critical`, or via `MKOTA_VERIFY`).
 - Point to a custom config file with `--config /path/to/mkota.conf` (or `MKOTA_CONFIG`).
 - Preview the generated recovery installer without building a ZIP (using your config file, env vars, or CLI flags):
   ```bash

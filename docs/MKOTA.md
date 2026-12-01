@@ -86,6 +86,7 @@ Only the `.img` files present in `work_dir` are packaged and flashed. You can bu
 | `DEVICE` | Display name shown in the recovery banner | `"Infinix GT 20 Pro"` |
 | `FIRMWARE` | Build/version label shown in recovery and used as the output ZIP filename (`<FIRMWARE>-recovery-ab.zip`, must not contain `/`) | `"X6871-15.1.2.145SP02(OP001PF001AZ)"` |
 | `CODENAME` | Device codename verified against `ro.product.device` / `ro.build.product` / `ro.product.name` before flashing | `"X6871"` |
+| `VERIFY` *(optional)* | Post-flash verification mode: `critical` (default), `all`, or `none` | `"critical"` |
 
 You can provide these in any of three ways (precedence from highest to lowest: **CLI flags > `MKOTA_*` environment variables > config file**):
 
@@ -121,6 +122,22 @@ MKOTA_DEVICE="Infinix GT 20 Pro" \
 MKOTA_FIRMWARE="X6871-15.1.2.145SP02(OP001PF001AZ)" \
 MKOTA_CODENAME="X6871" \
 mkota ~/rom-work /tmp/mkota
+```
+
+#### Post-flash verification (`--verify`)
+
+By default, `mkota` embeds post-flash verification into `update-binary`. You can choose the mode via `--verify <mode>`, `MKOTA_VERIFY`, or `VERIFY` in `mkota.conf`:
+
+| Mode | What it verifies on-device | Speed |
+| :--- | :--- | :--- |
+| `critical` *(default)* | Full SHA-256 on all firmware & boot/vbmeta partitions (`_a` and `_b`), plus block-device mapping & size check (`blockdev --getsize64`) on all super partitions | Fast (~1–2s) |
+| `all` | Full SHA-256 on **every** flashed partition, including all super partitions (`system`, `vendor`, `product`, `tr_*`) | Slower (~15–30s) |
+| `none` | Skips post-flash verification | Instant |
+
+Example:
+
+```bash
+mkota --verify=all ~/rom-work /tmp/mkota
 ```
 
 ### 4. Preview the generated `update-binary` (optional)
@@ -176,7 +193,8 @@ Inside the ZIP:
 4. **Firmware flashing**: Flashes any included `firmware/*.img` files to **both** `_a` and `_b` slots.
 5. **Logical partition setup** *(when super partitions are included)*: Clears existing logical partitions for the included names on both slots, creates full-size partitions on the active slot (`$SLOT`), and creates zero-size placeholder partitions on the inactive slot (`$OTHER_SLOT`).
 6. **System & super flashing**: Flashes boot/system images (`boot`, `dtbo`, `vbmeta`, etc.) to both slots, streams zstd-compressed super partitions to `/dev/block/mapper/<partition>$SLOT`, and remaps the target slot for clean mounting.
-7. **Sync & cleanup**: Flushes write buffers (`sync`) and removes `/tmp/META-INF/zstd`.
+7. **Post-flash verification** *(when `--verify` is `critical` or `all`)*: Flushes caches (`sync`, `drop_caches`, `blockdev --flushbufs`) and verifies flashed partitions against the exact byte size and SHA-256 hashes computed at build time.
+8. **Sync & cleanup**: Flushes write buffers (`sync`) and removes `/tmp/META-INF/zstd` via an `EXIT` trap.
 
 ---
 
