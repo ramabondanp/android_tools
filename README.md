@@ -108,6 +108,8 @@ zstd -d system.img.zst
 
 `mkota` compresses logical super partitions with `zstd`, bundles `zstd-arm64` for on-device flashing, generates the recovery `update-binary` script, and writes the final archive to `<work_dir>/<FIRMWARE>-recovery-ab.zip`.
 
+For a complete step-by-step walkthrough (preparing images, supported partitions, recovery flashing flow, and troubleshooting), see the [**`mkota` User Guide**](docs/MKOTA.md).
+
 Provide device metadata (`DEVICE`, `FIRMWARE`, `CODENAME`) via CLI flags, environment variables, or a config file (precedence: **CLI flags > environment variables > config file**):
 
 ```bash
