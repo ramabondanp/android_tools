@@ -578,11 +578,16 @@ manage_logical_partition() {
 
     case "$operation" in
         clear)
-            lptools unmap "$partition$slot" || true
-            lptools remove "$partition$slot" || true
+            lptools unmap "$partition$slot" >/dev/null 2>&1 || true
+            lptools remove "$partition$slot" >/dev/null 2>&1 || true
             ;;
         create)
             lptools create "$partition$slot" "$size" || checkExit
+            if [ ! -b "/dev/block/mapper/$partition$slot" ]; then
+                lptools map "$partition$slot" \
+                    || wait_for_block_device "/dev/block/mapper/$partition$slot" \
+                    || checkExit
+            fi
             ;;
         create_optional)
             lptools create "$partition$slot" "$size" || true
