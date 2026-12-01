@@ -498,9 +498,16 @@ flash_partition_zstd() {
 flash_firmware_both_slots() {
     img_file="$1"
     base_name="$2"
+    dest_a="/dev/block/by-name/${base_name}_a"
+    dest_b="/dev/block/by-name/${base_name}_b"
 
-    flash_partition "$img_file" "/dev/block/by-name/${base_name}_a" "- Flashing partition ${base_name} to both slots"
-    flash_partition "$img_file" "/dev/block/by-name/${base_name}_b" ""
+    if [ ! -b "$dest_a" ] || [ ! -b "$dest_b" ]; then
+        ui_print "Error: Target A/B block devices for ${base_name} not found (${dest_a}, ${dest_b})"
+        exit 1
+    fi
+
+    flash_partition "$img_file" "$dest_a" "- Flashing partition ${base_name} to both slots"
+    flash_partition "$img_file" "$dest_b" ""
 }
 
 getVolumeKey() {
@@ -652,9 +659,15 @@ ui_print " "
 SLOT=$(getprop ro.boot.slot_suffix)
 if [ -z "$SLOT" ]; then
     raw_slot=$(getprop ro.boot.slot)
-    [ -n "$raw_slot" ] && SLOT="_${raw_slot}"
+    [ -n "$raw_slot" ] && SLOT="_${raw_slot#_}"
 fi
 ui_print "Checking boot slot... ${SLOT}"
+
+case "$SLOT" in
+    "_a") OTHER_SLOT="_b" ;;
+    "_b") OTHER_SLOT="_a" ;;
+    *) ui_print "- Unknown boot slot: $SLOT"; exit 1 ;;
+esac
 
 # Remap
 lptools clear-cow
@@ -685,16 +698,7 @@ _emit_system_and_super_flashing() {
         printf '# Clear existing partitions\n'
         _emit_multiline_call 'process_partitions_for_slots "clear"' "${FOUND_SUPER_PARTITIONS[@]}"
 
-        cat <<'EOF'
-
-# Create new partitions
-case "$SLOT" in
-    "_a") OTHER_SLOT="_b" ;;
-    "_b") OTHER_SLOT="_a" ;;
-    *) ui_print "- Unknown boot slot: $SLOT"; exit 1 ;;
-esac
-
-EOF
+        printf '\n# Create new partitions\n'
         _emit_multiline_call 'create_partitions_for_slot "$SLOT" "$OTHER_SLOT"' "${FOUND_SUPER_SPECS[@]}"
     fi
 
@@ -723,7 +727,13 @@ emit_update_binary() {
     _emit_update_binary_preamble
     _emit_firmware_flashing
     _emit_system_and_super_flashing
-    printf '\nexit 0\n'
+    cat <<'EOF'
+
+sync
+rm -f /tmp/META-INF/zstd
+
+exit 0
+EOF
 }
 
 # ---------------------------------------------------------------------------
