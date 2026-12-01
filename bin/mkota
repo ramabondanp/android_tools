@@ -448,8 +448,20 @@ _emit_update_binary_header() {
 OUTFD="/proc/self/fd/$2"
 ZIPFILE="$3"
 
+trap 'rm -f /tmp/META-INF/zstd' EXIT
+
 ui_print() {
     printf 'ui_print %s\nui_print\n' "$1" >>"$OUTFD"
+}
+
+wait_for_block_device() {
+    target="$1"
+    retries=3
+    while [ ! -b "$target" ] && [ "$retries" -gt 0 ]; do
+        sleep 1
+        retries=$((retries - 1))
+    done
+    [ -b "$target" ]
 }
 
 # Extract and flash an uncompressed image to a target partition
@@ -482,7 +494,7 @@ flash_partition_zstd() {
     dest="$2"
     partition_name="${dest##*/}"
 
-    if [ ! -b "$dest" ]; then
+    if ! wait_for_block_device "$dest"; then
         ui_print "Error: Target block device $dest not found"
         exit 1
     fi
@@ -615,15 +627,6 @@ process_partitions_for_slot() {
     done
 }
 
-unzip -o "$ZIPFILE" META-INF/zstd -d /tmp || {
-    ui_print "Error: Failed to extract zstd binary"
-    exit 1
-}
-chmod 0755 /tmp/META-INF/zstd || {
-    ui_print "Error: Failed to set permissions on zstd binary"
-    exit 1
-}
-
 ui_print " "
 EOF
 }
@@ -652,6 +655,15 @@ _emit_update_binary_preamble() {
     cat <<'EOF'
 
 checkDevice
+
+unzip -o "$ZIPFILE" META-INF/zstd -d /tmp || {
+    ui_print "Error: Failed to extract zstd binary"
+    exit 1
+}
+chmod 0755 /tmp/META-INF/zstd || {
+    ui_print "Error: Failed to set permissions on zstd binary"
+    exit 1
+}
 
 unmountPartitions
 
@@ -730,7 +742,6 @@ emit_update_binary() {
     cat <<'EOF'
 
 sync
-rm -f /tmp/META-INF/zstd
 
 exit 0
 EOF
