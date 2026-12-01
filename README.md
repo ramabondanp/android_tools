@@ -4,28 +4,32 @@ A ready-to-use collection of prebuilt `x86_64` Linux binaries and scripts for ex
 
 ## Quick Start
 
-Add the `bin/` directory to your `PATH` so you can run any tool from anywhere:
+Clone the repository and add `bin/` to your `PATH` so you can run any tool from anywhere:
 
 ```bash
+git clone https://github.com/ramabondanp/android_tools.git
+cd android_tools
 export PATH="$PWD/bin:$PATH"
 ```
 
-Run any tool with `--help` (or `-h`) to see its full list of options.
+Run a tool with `-h` or `--help` (or with no arguments, for `simg2img`) to inspect its options.
 
 ## Included Tools
 
-| Tool | Target | Linkage | Version / Source | What it does |
-| :--- | :--- | :--- | :--- | :--- |
-| `payload-extract` | `x86_64` | Static (PIE) | Rust | Extracts, lists, and verifies partitions from `payload.bin` (supports local files, ZIPs, and HTTP/HTTPS URLs). |
-| `ota_extractor` | `x86_64` | Static | AOSP | Extracts partition images from full or incremental Android OTA `payload.bin` files. |
-| `lpunpack` | `x86_64` | Static | AOSP | Unpacks a dynamic `super.img` into individual partition images (`system.img`, `vendor.img`, etc.). |
-| `simg2img` | `x86_64` | Static | AOSP | Converts Android sparse images into raw, mountable filesystem images. |
-| `extract.erofs` | `x86_64` | Static | `1.0.6` (`erofs-utils 1.8.4`) | Extracts files from EROFS partition images used in modern Android builds. |
-| `mkfs.erofs` | `x86_64` | Static | `erofs-utils 1.8.4` | Builds an EROFS filesystem image from a directory. |
-| `brotli` | `x86_64` | Static | `1.2.0` | Compresses and decompresses Brotli-encoded OTA blobs. |
-| `zstd` | `x86_64` | Static | `1.5.8` | Compresses and decompresses Zstandard archives on the host. |
-| `zstd-arm64` | `ARM64` | Static | `1.5.8` | Prebuilt ARM64 `zstd` binary bundled by `mkota` for on-device decompression in recovery. |
-| `mkota` | Script | Bash | Included | Packages extracted partition and firmware images into a recovery-flashable A/B ROM ZIP. |
+All native binaries are statically linked and have no external shared-library dependencies (`mkota` requires `bash` and `zip` on the host; `zstd` is bundled).
+
+| Tool | Target | Version / Source | What it does |
+| :--- | :--- | :--- | :--- |
+| `payload-extract` | `x86_64` | `0.1.1` (Rust) | Extracts, lists, and verifies partitions from `payload.bin`, OTA ZIPs, or HTTP/HTTPS URLs. |
+| `ota_extractor` | `x86_64` | AOSP | Extracts partition images from full or incremental Android OTA `payload.bin` files. |
+| `lpunpack` | `x86_64` | AOSP | Unpacks a dynamic `super.img` into individual partition images (`system.img`, `vendor.img`, etc.). |
+| `simg2img` | `x86_64` | AOSP | Converts Android sparse images into raw, mountable filesystem images. |
+| `extract.erofs` | `x86_64` | `1.0.6` (`erofs-utils 1.8.4`) | Extracts files from EROFS partition images used in modern Android builds. |
+| `mkfs.erofs` | `x86_64` | `erofs-utils 1.8.4` | Builds an EROFS filesystem image from a directory. |
+| `brotli` | `x86_64` | `1.2.0` | Compresses and decompresses Brotli-encoded OTA blobs (`.br`). |
+| `zstd` | `x86_64` | `1.5.8` | Compresses and decompresses Zstandard archives (`.zst`) on the host. |
+| `zstd-arm64` | `ARM64` | `1.5.8` | Prebuilt ARM64 `zstd` binary bundled by `mkota` for on-device decompression in recovery. |
+| `mkota` | Script | Bash | Packages extracted partition and firmware images into a recovery-flashable A/B ROM ZIP. |
 
 ---
 
@@ -39,11 +43,14 @@ Works with local `payload.bin` files, OTA `.zip` archives, and direct HTTP/HTTPS
 # List partitions in a payload
 payload-extract list /path/to/payload.bin
 
-# Extract all partitions
+# Extract all partitions (defaults to ./output)
 payload-extract extract /path/to/payload.bin
 
-# Show OTA metadata
-payload-extract ota-metadata /path/to/payload.bin
+# Show payload metadata
+payload-extract metadata /path/to/payload.bin
+
+# Show OTA package metadata (requires an OTA ZIP or URL)
+payload-extract ota-metadata /path/to/ota.zip
 
 # Verify extracted partitions against payload hashes
 payload-extract verify /path/to/payload.bin
@@ -78,7 +85,7 @@ lpunpack -p system super.img ./output/
 extract.erofs -i system.img -x
 
 # Build an EROFS image from a directory
-mkfs.erofs -d /path/to/source_directory system.img
+mkfs.erofs system.img /path/to/source_directory
 ```
 
 ### Convert sparse images with `simg2img`
@@ -87,9 +94,19 @@ mkfs.erofs -d /path/to/source_directory system.img
 simg2img system.img system.raw.img
 ```
 
+### Decompress Brotli or Zstandard images (`brotli` & `zstd`)
+
+```bash
+# Decompress a Brotli-encoded OTA image
+brotli -d system.new.dat.br
+
+# Decompress a Zstandard-compressed partition image
+zstd -d system.img.zst
+```
+
 ### Build a flashable A/B ROM ZIP with `mkota`
 
-`mkota` compresses logical super partitions with `zstd`, bundles `zstd-arm64` for on-device flashing, and generates the recovery `update-binary` script automatically.
+`mkota` compresses logical super partitions with `zstd`, bundles `zstd-arm64` for on-device flashing, generates the recovery `update-binary` script, and writes the final archive to `<work_dir>/<FIRMWARE>-recovery-ab.zip`.
 
 Provide device metadata (`DEVICE`, `FIRMWARE`, `CODENAME`) via CLI flags, environment variables, or a config file (precedence: **CLI flags > environment variables > config file**):
 
@@ -118,7 +135,7 @@ mkota /path/to/images /tmp/mkota
 Additional `mkota` options:
 
 - Point to a custom config file with `--config /path/to/mkota.conf` (or `MKOTA_CONFIG`).
-- Preview the generated recovery installer without building a ZIP:
+- Preview the generated recovery installer without building a ZIP (using your config file, env vars, or CLI flags):
   ```bash
   mkota --print-update-binary /path/to/images
   ```
