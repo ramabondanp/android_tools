@@ -187,7 +187,7 @@ Inside the ZIP:
 
 #### What happens during installation on the device
 
-1. **Device verification (`checkDevice`)**: Checks `CODENAME` against the device's build properties. If it does not match, recovery pauses and asks you to confirm with the hardware volume keys (**Volume `+`** = continue, **Volume `-`** = abort).
+1. **Device verification (`check_device`)**: Checks `CODENAME` against the device's build properties. If it does not match, recovery pauses and asks you to confirm with the hardware volume keys (**Volume `+`** = continue, **Volume `-`** = abort).
 2. **Slot detection**: Detects the active A/B boot slot (`_a` or `_b`) and validates it before touching any partition.
 3. **Preparation**: Extracts `META-INF/zstd` to `/tmp`, unmounts logical partitions, and clears Virtual A/B COW snapshots (`lptools clear-cow`).
 4. **Firmware flashing**: Flashes any included `firmware/*.img` files to **both** `_a` and `_b` slots.
