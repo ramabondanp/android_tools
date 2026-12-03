@@ -129,6 +129,15 @@ get_file_size() {
         || die "Failed to determine file size for: $1"
 }
 
+is_sparse_image() {
+    local file="$1"
+    local magic=""
+    if command -v od >/dev/null 2>&1; then
+        magic="$(od -An -tx1 -N4 -- "$file" 2>/dev/null | tr -d ' \t\n\r')"
+    fi
+    [[ "$magic" == "3aff26ed" ]]
+}
+
 get_file_sha256() {
     local file="$1"
     if command -v sha256sum >/dev/null 2>&1; then

@@ -61,11 +61,11 @@ get_volume_key() {
 }
 
 check_device() {
-    my_device=$(getprop ro.product.device)
-    [ -z "$my_device" ] && my_device=$(getprop ro.build.product)
-    [ -z "$my_device" ] && my_device=$(getprop ro.product.name)
+    device_props="$(getprop ro.product.device)
+$(getprop ro.build.product)
+$(getprop ro.product.name)"
 
-    if ! printf '%s\n' "$my_device" | grep -iqF -- "$ROM_CODENAME"; then
+    if ! printf '%s\n' "$device_props" | grep -iqF -- "$ROM_CODENAME"; then
         ui_print "- Device code verification failed. Please double-check if this package matches your device model."
         ui_print "- Flashing the wrong package may cause bricking, and you will bear the consequences. Do you want to continue flashing?"
         if ! get_volume_key; then
@@ -173,10 +173,21 @@ flash_partition_zstd() {
 # ---------------------------------------------------------------------------
 # Dynamic super partition management (lptools)
 # ---------------------------------------------------------------------------
+unmap_logical_partition() {
+    target_part="$1"
+    retries=3
+    while [ -b "/dev/block/mapper/${target_part}" ] && [ "$retries" -gt 0 ]; do
+        lptools unmap "$target_part" >/dev/null 2>&1 && return 0
+        sleep 1
+        retries=$((retries - 1))
+    done
+    lptools unmap "$target_part" >/dev/null 2>&1 || true
+}
+
 clear_logical_partitions() {
     for partition in "$@"; do
         for slot in _a _b; do
-            lptools unmap "${partition}${slot}" >/dev/null 2>&1 || true
+            unmap_logical_partition "${partition}${slot}"
             lptools remove "${partition}${slot}" >/dev/null 2>&1 || true
         done
     done
@@ -204,8 +215,9 @@ remap_logical_partitions() {
     slot="$1"
     shift
 
+    sync
     for partition in "$@"; do
-        lptools unmap "${partition}${slot}" || true
+        unmap_logical_partition "${partition}${slot}"
         lptools map "${partition}${slot}" || check_exit
     done
 }

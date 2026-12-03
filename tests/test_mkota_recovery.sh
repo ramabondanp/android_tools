@@ -212,6 +212,10 @@ case "$cmd" in
         exit 0
         ;;
     unmap)
+        if [ "${SIM_LPTOOLS_UNMAP_FAIL_ONCE:-0}" = "1" ] && [ ! -f "${SIM_ROOT}/logs/unmap_failed_once" ]; then
+            : > "${SIM_ROOT}/logs/unmap_failed_once"
+            exit 16
+        fi
         rm -f "$mapper"
         ;;
     remove)
@@ -329,10 +333,12 @@ run_recovery_install() {
         "$raw_script" > "$sim_script"
 
     : > "$ui_log"
+    local stderr_log="${sim_dir}/logs/stderr.log"
+    : > "$stderr_log"
     local rc=0
     exec 9>"$ui_log"
     SIM_ROOT="$sim_dir" PATH="${sim_dir}/bin:${PATH}" \
-        "$POSIX_SH" "$sim_script" 3 9 "$zip_path" >/dev/null 2>&1 || rc=$?
+        "$POSIX_SH" "$sim_script" 3 9 "$zip_path" >/dev/null 2>"$stderr_log" || rc=$?
     exec 9>&-
     return "$rc"
 }
@@ -377,8 +383,9 @@ test_full_install_verify_critical_slot_a() {
     assert_file_contains "${sim}/logs/umount.log"  "/system_root" "unmounted /system_root"
     assert_file_contains "${sim}/logs/umount.log"  "/tr_mi" "unmounted /tr_mi"
 
-    # EXIT trap must remove extracted zstd
+    # EXIT trap must remove extracted zstd and drop_caches must not leak stderr
     [[ ! -e "${sim}/tmp/META-INF/zstd" ]] || { echo "    FAIL: zstd not cleaned up on EXIT" >&2; return 1; }
+    assert_file_not_contains "${sim}/logs/stderr.log" "drop_caches" "no drop_caches stderr leak"
 }
 
 test_full_install_verify_all_slot_b_fallback_prop() {
@@ -523,6 +530,48 @@ test_busybox_dd_hash_fallback() {
     assert_file_contains "${sim}/logs/ui.log" "- Verified tr_mi_a (SHA-256 OK)"  "dd fallback verified exact-4K tr_mi_a"
 }
 
+test_device_match_via_fallback_prop_when_device_differs() {
+    local sim="${TEST_ROOT}/t_prop_fallback"
+    create_recovery_sandbox "$sim"
+
+    # Even with non-matching ro.product.device and Vol-, ro.product.name match must succeed
+    SIM_PROP_DEVICE="GENERIC_DEVICE" SIM_PROP_PRODUCT_NAME="SIM6871-OP" SIM_VOLUME_KEY="down" \
+        run_recovery_install "$sim" "$ZIP_CRITICAL"
+
+    assert_file_not_contains "${sim}/logs/ui.log" "Device code verification failed" "matched via ro.product.name"
+    assert_files_identical "${WORK_DIR}/boot.img" "${sim}/dev/block/by-name/boot_a" "boot_a flashed"
+}
+
+test_lptools_transient_unmap_busy_retries() {
+    local sim="${TEST_ROOT}/t_unmap_retry"
+    create_recovery_sandbox "$sim"
+
+    SIM_LPTOOLS_UNMAP_FAIL_ONCE=1 \
+        run_recovery_install "$sim" "$ZIP_CRITICAL"
+
+    assert_files_identical "${WORK_DIR}/system.img" "${sim}/dev/block/mapper/system_a" "system_a flashed after unmap retry"
+    local unmap_count
+    unmap_count="$(grep -Fxc "unmap system_a" "${sim}/logs/lptools.log")"
+    assert_eq "3" "$unmap_count" "lptools unmap retried once on clear + succeeded on remap"
+}
+
+test_sparse_image_rejected() {
+    local sparse_dir="${TEST_ROOT}/t_sparse"
+    local out_log="${TEST_ROOT}/t_sparse.log"
+    mkdir -p "$sparse_dir"
+    printf '\x3a\xff\x26\xed\x01\x00\x00\x00' > "${sparse_dir}/system.img"
+
+    local rc=0
+    "$MKOTA_BIN" \
+        --device "Simulated Phone Pro" \
+        --firmware "SIM-sparse" \
+        --codename "SIM6871" \
+        "$sparse_dir" "${TEST_ROOT}/stage-sparse" >"$out_log" 2>&1 || rc=$?
+
+    assert_eq "1" "$rc" "mkota rejected sparse image"
+    assert_file_contains "$out_log" "Android sparse image detected" "sparse image error logged"
+}
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -543,6 +592,9 @@ main() {
     run_test test_super_size_mismatch_detected
     run_test test_lptools_failure_triggers_check_exit
     run_test test_busybox_dd_hash_fallback
+    run_test test_device_match_via_fallback_prop_when_device_differs
+    run_test test_lptools_transient_unmap_busy_retries
+    run_test test_sparse_image_rejected
 
     printf '\nSummary: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
     (( FAIL_COUNT == 0 ))

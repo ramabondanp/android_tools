@@ -9,10 +9,28 @@ declare -a FOUND_SUPER_PARTITIONS=()
 declare -A IMG_SIZE=()
 declare -A IMG_SHA256=()
 
+_scan_image_group() {
+    local work_dir="$1"
+    local target_array_name="$2"
+    shift 2
+
+    local -n target_array="$target_array_name"
+    local name img_path
+    for name in "$@"; do
+        img_path="${work_dir}/${name}.img"
+        if [[ -f "$img_path" ]]; then
+            if is_sparse_image "$img_path"; then
+                die "Android sparse image detected: ${img_path}. Convert it to a raw image with simg2img first."
+            fi
+            target_array+=("$name")
+            IMG_SIZE["$name"]="$(get_file_size "$img_path")"
+        fi
+    done
+}
+
 # Scan WORK_DIR once and record all present firmware, system, and super images.
 discover_images() {
     local work_dir="$1"
-    local name img_path
 
     FOUND_FIRMWARES=()
     FOUND_SYSTEMS=()
@@ -20,29 +38,9 @@ discover_images() {
     IMG_SIZE=()
     IMG_SHA256=()
 
-    for name in "${FIRMWARES[@]}"; do
-        img_path="${work_dir}/${name}.img"
-        if [[ -f "$img_path" ]]; then
-            FOUND_FIRMWARES+=("$name")
-            IMG_SIZE["$name"]="$(get_file_size "$img_path")"
-        fi
-    done
-
-    for name in "${SYSTEMS[@]}"; do
-        img_path="${work_dir}/${name}.img"
-        if [[ -f "$img_path" ]]; then
-            FOUND_SYSTEMS+=("$name")
-            IMG_SIZE["$name"]="$(get_file_size "$img_path")"
-        fi
-    done
-
-    for name in "${ALL_SUPER_PARTITIONS[@]}"; do
-        img_path="${work_dir}/${name}.img"
-        if [[ -f "$img_path" ]]; then
-            FOUND_SUPER_PARTITIONS+=("$name")
-            IMG_SIZE["$name"]="$(get_file_size "$img_path")"
-        fi
-    done
+    _scan_image_group "$work_dir" FOUND_FIRMWARES "${FIRMWARES[@]}"
+    _scan_image_group "$work_dir" FOUND_SYSTEMS "${SYSTEMS[@]}"
+    _scan_image_group "$work_dir" FOUND_SUPER_PARTITIONS "${ALL_SUPER_PARTITIONS[@]}"
 }
 
 # Compute SHA-256 checksums for images that will be verified on-device.
@@ -204,7 +202,7 @@ _emit_post_flash_verification() {
 ui_print " "
 ui_print "Verifying flashed partitions..."
 sync
-echo 3 >/proc/sys/vm/drop_caches 2>/dev/null || true
+{ echo 3 >/proc/sys/vm/drop_caches; } 2>/dev/null || true
 EOF
 
     local name
