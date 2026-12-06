@@ -1,11 +1,11 @@
 # `mkota` User Guide
 
-`mkota` packages extracted Android partition images into a recovery-flashable A/B ROM ZIP (compatible with TWRP, OrangeFox, and other custom recoveries that include `lptools`).
+`mkota` packages extracted Android partition images into a recovery-flashable A/B ROM ZIP (compatible with TWRP, OrangeFox, PBRP, and other custom recoveries—no preinstalled `lptools` or `lpdump` required).
 
 It automatically:
 
 - Compresses dynamic `super` partitions with `zstd` (stored without double-compression inside the ZIP).
-- Bundles the prebuilt ARM64 `zstd` binary (`bin/zstd-arm64`) for fast on-device decompression.
+- Bundles prebuilt static ARM64 recovery binaries (`bin/zstd-arm64`, `bin/lptools-arm64`, and `bin/lpdump-arm64`) for self-contained on-device decompression, pre-flight inspection, and dynamic partition management.
 - Generates a POSIX `/sbin/sh` `META-INF/com/google/android/update-binary` installer script tailored to the exact images present in your working directory.
 
 ---
@@ -20,7 +20,7 @@ It automatically:
 
 ### Target Device
 - ARM64 Android A/B device with dynamic (`super`) partitions
-- Custom recovery (TWRP / OrangeFox / PBRP) with `lptools` available
+- Custom recovery (TWRP / OrangeFox / PBRP) — static ARM64 `zstd`, `lptools`, and `lpdump` are bundled inside the ZIP automatically
 
 ---
 
@@ -151,9 +151,14 @@ mkota --full-super ~/rom-work /tmp/mkota
 
 In `--full-super` mode, recovery flashing stays completely unattended (no extra prompts): all existing logical partitions inside `super` (including leftover/custom partitions from previous ROMs) are cleared automatically before creating the new layout.
 
-#### Optional bundled ARM64 recovery tools
+#### Bundled ARM64 recovery tools
 
-Besides `bin/zstd-arm64` (always bundled), if you place `bin/lptools-arm64` or `bin/lpdump-arm64` in `bin/`, `mkota` automatically bundles them into `META-INF/bin/` inside the ZIP and prepends them to `PATH` during installation.
+When a ZIP includes super partitions, `mkota` automatically bundles the prebuilt static ARM64 binaries from `bin/`:
+- `bin/zstd-arm64` → `META-INF/zstd`
+- `bin/lptools-arm64` → `META-INF/bin/lptools`
+- `bin/lpdump-arm64` → `META-INF/bin/lpdump`
+
+During installation, `update-binary` extracts them to `/tmp/META-INF/` and prepends `/tmp/META-INF/bin` to `PATH`, so flashing does not depend on recovery-specific `lptools`/`lpdump` builds. All temporary binaries are removed on exit via an `EXIT` trap.
 
 ### 4. Preview the generated `update-binary` (optional)
 
@@ -188,7 +193,9 @@ Inside the ZIP:
 ├── META-INF/
 │   ├── com/google/android/update-binary
 │   ├── zstd
-│   └── bin/                (optional: bundled lptools / lpdump if present in bin/*-arm64)
+│   └── bin/                (included when super partitions are packaged)
+│       ├── lpdump
+│       └── lptools
 ├── firmware/
 │   └── <firmware>.img
 ├── <boot/system>.img
@@ -207,7 +214,7 @@ Inside the ZIP:
 flowchart TD
     Start(["Start recovery ZIP install"]) --> Banner["print_banner -> check_device -> detect_boot_slot"]
     Banner -- "Mismatch (Vol-) or unknown slot" --> Abort0(["Abort (0 writes)"])
-    Banner -- "OK" --> Tools["Extract META-INF/zstd + optional META-INF/bin/* to /tmp"]
+    Banner -- "OK" --> Tools["Extract bundled META-INF/zstd and META-INF/bin/* to /tmp"]
 
     subgraph Preflight ["1. Read-Only Pre-Flight Checks (0 writes to device)"]
         Tools --> CheckAB{"All _a and _b block devices exist?"}
@@ -242,7 +249,7 @@ flowchart TD
 ```
 
 1. **Device & slot verification**: Checks `CODENAME` (pausing for Volume `+`/`-` only on mismatch) and validates active slot `_a` or `_b`.
-2. **Tool extraction (`/tmp` only)**: When super partitions are included, extracts `META-INF/zstd` and any optional bundled `META-INF/bin/*` (`lptools`, `lpdump`) into `/tmp/META-INF/`.
+2. **Tool extraction (`/tmp` only)**: When super partitions are included, extracts the bundled static ARM64 `META-INF/zstd` and `META-INF/bin/*` (`lptools`, `lpdump`) into `/tmp/META-INF/` and prepends `/tmp/META-INF/bin` to `PATH`.
 3. **Read-only pre-flight checks** *(before any device write)*:
    - Verifies all target A/B physical block devices (`_a` and `_b`) exist.
    - When super partitions are included, validates LP metadata (`lptools free`), compares dynamic LP `super` size vs raw `/dev/block/by-name/super` and package size (warns if shrunk but fits, aborts before any writes if unfit), checks free space (accounting for `--full-super` clean wipe vs partial preservation), and flags `lptools unlimited-group` if the active group cap is tight.
