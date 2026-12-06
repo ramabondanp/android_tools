@@ -414,6 +414,24 @@ if [ "\${1:-}" = "-o" ] && [ "\${3:-}" = "META-INF/zstd" ] && [ "\${4:-}" = "-d"
     exit 0
 fi
 
+if [ "\${1:-}" = "-o" ] && [ "\${3:-}" = "META-INF/bin/*" ] && [ "\${4:-}" = "-d" ]; then
+    "${REAL_UNZIP}" "\$@" >/dev/null || exit 1
+    for tool_path in "\${5}/META-INF/bin/"*; do
+        [ -f "\$tool_path" ] || continue
+        tool_name="\${tool_path##*/}"
+        # Swap extracted ARM64 ELF binaries with sandbox mocks so tests run natively on host;
+        # keep shell-script mocks bundled by tests untouched.
+        if /usr/bin/head -c 4 "\$tool_path" 2>/dev/null | grep -q "ELF"; then
+            if [ -x "\${SIM_ROOT}/bin/\${tool_name}" ]; then
+                cp -- "\${SIM_ROOT}/bin/\${tool_name}" "\$tool_path"
+            else
+                rm -f "\$tool_path"
+            fi
+        fi
+    done
+    exit 0
+fi
+
 if [ "\${1:-}" = "-p" ] && [ -n "\${SIM_CORRUPT_ENTRY:-}" ] && [ "\${3:-}" = "\$SIM_CORRUPT_ENTRY" ]; then
     tmp_corrupt="\${SIM_ROOT}/tmp/corrupt.bin"
     "${REAL_UNZIP}" "\$@" > "\$tmp_corrupt"
