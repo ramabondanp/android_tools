@@ -87,8 +87,7 @@ Only the `.img` files present in `work_dir` are packaged and flashed. You can bu
 | `FIRMWARE` | Build/version label shown in recovery and used as the output ZIP filename (`<FIRMWARE>-recovery-ab.zip`, must not contain `/`) | `"X6871-15.1.2.145SP02(OP001PF001AZ)"` |
 | `CODENAME` | Device codename verified against `ro.product.device` / `ro.build.product` / `ro.product.name` before flashing | `"X6871"` |
 | `VERIFY` *(optional)* | Post-flash verification mode: `critical` (default), `all`, or `none` | `"critical"` |
-| `FULL_SUPER` *(optional)* | Set to `1` (or pass `--full-super`) for full ROM packages: auto-removes extra/custom logical partitions when space is tight and auto-recreates `super` via `lpmake` if shrunk/corrupt (zero prompts for end-users) | `1` |
-| `SUPER_GROUP` *(optional)* | Fallback dynamic partition group name when `--full-super` recreates unreadable/corrupt `super` metadata (default: `main`) | `"transsion_dynamic_partitions"` |
+| `FULL_SUPER` *(optional)* | Set to `1` (or pass `--full-super`) for full ROM packages: wipes all existing logical partitions in `super` (including custom/leftover ones) with zero extra prompts | `1` |
 
 You can provide these in any of three ways (precedence from highest to lowest: **CLI flags > `MKOTA_*` environment variables > config file**):
 
@@ -144,15 +143,17 @@ mkota --verify=all ~/rom-work /tmp/mkota
 
 #### Full-super mode (`--full-super`)
 
-By default, `mkota` never deletes logical partitions outside the ZIP (safe for partial updates like `system`-only packages). When building a **full ROM** package that replaces all dynamic partitions, pass `--full-super` (or set `FULL_SUPER=1` in `mkota.conf` / `MKOTA_FULL_SUPER=1`):
+By default, `mkota` only clears logical partitions included in the ZIP (safe for partial updates like `system`-only packages). When building a **full ROM** package that replaces all dynamic partitions, pass `--full-super` (or set `FULL_SUPER=1` in `mkota.conf` / `MKOTA_FULL_SUPER=1`):
 
 ```bash
-mkota --full-super --super-group transsion_dynamic_partitions ~/rom-work /tmp/mkota
+mkota --full-super ~/rom-work /tmp/mkota
 ```
 
-In `--full-super` mode, recovery flashing stays completely unattended (no extra volume-key prompts):
-- Automatically removes leftover/custom logical partitions from previous ROMs if space is tight.
-- Automatically recreates `super` LP metadata at full raw `super` capacity using `lpmake` (either from recovery `$PATH` or automatically bundled from `bin/lpmake-arm64` if present) when `super` is corrupted or was previously flashed with a smaller `super.img` that cannot fit the ROM. If `lpmake` is unavailable, it still aborts cleanly before any writes.
+In `--full-super` mode, recovery flashing stays completely unattended (no extra prompts): all existing logical partitions inside `super` (including leftover/custom partitions from previous ROMs) are cleared automatically before creating the new layout.
+
+#### Optional bundled ARM64 recovery tools
+
+Besides `bin/zstd-arm64` (always bundled), if you place `bin/lptools-arm64` or `bin/lpdump-arm64` in `bin/`, `mkota` automatically bundles them into `META-INF/bin/` inside the ZIP and prepends them to `PATH` during installation.
 
 ### 4. Preview the generated `update-binary` (optional)
 
@@ -187,7 +188,7 @@ Inside the ZIP:
 ├── META-INF/
 │   ├── com/google/android/update-binary
 │   ├── zstd
-│   └── lpmake              (optional, bundled with --full-super if bin/lpmake-arm64 exists)
+│   └── bin/                (optional: bundled lptools / lpdump if present in bin/*-arm64)
 ├── firmware/
 │   └── <firmware>.img
 ├── <boot/system>.img
@@ -204,73 +205,50 @@ Inside the ZIP:
 
 ```mermaid
 flowchart TD
-    Start(["Start recovery ZIP install"]) --> Banner["print_banner"]
-    Banner --> DevCheck{"check_device: CODENAME matches?"}
-    DevCheck -- "No: Vol-" --> Abort0(["Abort (0 writes)"])
-    DevCheck -- "No: Vol+ override" --> Slot
-    DevCheck -- "Yes" --> Slot{"detect_boot_slot: _a or _b?"}
-    Slot -- "Unknown" --> Abort0
-    Slot -- "Valid (_a / _b)" --> PreflightAB
+    Start(["Start recovery ZIP install"]) --> Banner["print_banner -> check_device -> detect_boot_slot"]
+    Banner -- "Mismatch (Vol-) or unknown slot" --> Abort0(["Abort (0 writes)"])
+    Banner -- "OK" --> Tools["Extract META-INF/zstd + optional META-INF/bin/* to /tmp"]
 
     subgraph Preflight ["1. Read-Only Pre-Flight Checks (0 writes to device)"]
-        PreflightAB{"check_block_devices_ab: all _a and _b targets exist?"}
-        PreflightAB -- "Missing" --> AbortPF(["Abort (0 writes)"])
-        PreflightAB -- "OK" --> HasSuper{"ZIP contains super partitions?"}
-        HasSuper -- "Yes" --> RawCheck{"Raw super >= required size?"}
-        RawCheck -- "No" --> AbortPF
-        RawCheck -- "Yes" --> LPCheck{"LP metadata readable and fits?"}
-        LPCheck -- "Fits (or shrunk but fits with warning)" --> SpaceCheck{"Free space >= required?"}
-        LPCheck -- "Corrupt or shrunk and does not fit" --> FullRecreate{"--full-super and lpmake available?"}
-        FullRecreate -- "Yes" --> MarkRecreate["Schedule lpmake super recreate"]
-        FullRecreate -- "No" --> AbortPF
-        SpaceCheck -- "Yes" --> GroupCheck["Check group max size (schedule unlimited-group if tight)"]
-        SpaceCheck -- "No: insufficient free space" --> FullExtra{"--full-super enabled?"}
-        FullExtra -- "Yes: extra LP reclaimable" --> MarkExtra["Schedule auto-remove extra/custom partitions"]
-        FullExtra -- "Yes: lpmake fallback" --> MarkRecreate
-        FullExtra -- "No" --> AbortPF
-        MarkExtra --> GroupCheck
+        Tools --> CheckAB{"All _a and _b block devices exist?"}
+        CheckAB -- "No" --> AbortPF(["Abort (0 writes)"])
+        CheckAB -- "Yes" --> HasSuper{"ZIP has super partitions?"}
+        HasSuper -- "Yes" --> CheckLP{"lptools free + raw/LP super size + free space OK?"}
+        CheckLP -- "No (corrupt, shrunk and unfit, or insufficient space)" --> AbortPF
+        CheckLP -- "Yes (warn if shrunk but fits; flag unlimited-group if tight)" --> AllocStart
     end
 
     HasSuper -- "No (firmware/boot only)" --> FlashFW
-    MarkRecreate --> Setup
-    GroupCheck --> Setup
 
-    subgraph SuperAlloc ["2. Super Preparation & Allocation (before firmware/boot)"]
-        Setup["extract_zstd + unmount_partitions"] --> PrepMode{"Recreate super scheduled?"}
-        PrepMode -- "Yes" --> Recreate["lpmake super_empty.img -> write super"]
-        PrepMode -- "No" --> ClearCow["lptools clear-cow (+ optional unlimited-group and extra LP removal)"]
-        Recreate --> ClearTarget["clear_logical_partitions (_a and _b)"]
-        ClearCow --> ClearTarget
+    subgraph SuperAlloc ["2. Super Allocation (before firmware/boot)"]
+        AllocStart["unmount_partitions + lptools clear-cow"] --> GroupUnlock["Optional lptools unlimited-group"]
+        GroupUnlock --> FullWipe{"--full-super?"}
+        FullWipe -- "Yes" --> WipeAll["Remove all existing logical partitions"]
+        FullWipe -- "No" --> ClearTarget["clear_logical_partitions (ZIP targets only)"]
+        WipeAll --> ClearTarget
         ClearTarget --> CreateLP["create_logical_partitions ($SLOT full size, $OTHER_SLOT 0 B)"]
     end
 
     CreateLP --> FlashFW
 
-    subgraph FlashVerify ["3. Partition Flashing & Verification"]
-        FlashFW["Flash firmware/*.img to both _a and _b (if present)"] --> FlashSys["Flash boot/system/*.img to both _a and _b (if present)"]
-        FlashSys --> FlashSuper["Stream *.img.zst to /dev/block/mapper/*$SLOT + remap (if super)"]
-        FlashSuper --> Verify{"--verify mode"}
-        Verify -- "critical" --> VerCrit["SHA-256 on firmware/boot (_a and _b) + super size check"]
-        Verify -- "all" --> VerAll["SHA-256 on all flashed partitions (including super)"]
-        Verify -- "none" --> Cleanup
-        VerCrit --> Cleanup["sync + EXIT trap cleanup (/tmp/META-INF/*)"]
-        VerAll --> Cleanup
+    subgraph FlashVerify ["3. Flashing & Post-Flash Verification"]
+        FlashFW["Flash firmware/*.img to _a and _b"] --> FlashSys["Flash boot/system/*.img to _a and _b"]
+        FlashSys --> FlashSuper["Stream *.img.zst to /dev/block/mapper/*$SLOT + remap"]
+        FlashSuper --> Verify["Post-flash verification (--verify: critical / all / none)"]
+        Verify --> Cleanup["sync + EXIT trap cleanup (/tmp/META-INF/*)"]
     end
 
     Cleanup --> Done(["Install Complete"])
 ```
 
-1. **Device verification (`check_device`)**: Checks `CODENAME` against the device's build properties. If it does not match, recovery pauses and asks you to confirm with the hardware volume keys (**Volume `+`** = continue, **Volume `-`** = abort).
-2. **Slot detection**: Detects the active A/B boot slot (`_a` or `_b`) and validates it before touching any partition.
-3. **Read-only pre-flight checks** *(before any write operation)*:
+1. **Device & slot verification**: Checks `CODENAME` (pausing for Volume `+`/`-` only on mismatch) and validates active slot `_a` or `_b`.
+2. **Tool extraction (`/tmp` only)**: When super partitions are included, extracts `META-INF/zstd` and any optional bundled `META-INF/bin/*` (`lptools`, `lpdump`) into `/tmp/META-INF/`.
+3. **Read-only pre-flight checks** *(before any device write)*:
    - Verifies all target A/B physical block devices (`_a` and `_b`) exist.
-   - When super partitions are included, checks `lptools` / LP metadata health (`lptools free`), compares dynamic LP `super` capacity against raw `/dev/block/by-name/super` and the package's required size (warning if a smaller `super.img` still fits), detects tight dynamic partition group limits, and checks free space against extra/custom logical partitions.
-   - In default mode, any unrecoverable space or metadata error aborts immediately before any writes (no confusing prompts). In `--full-super` mode, it automatically schedules removal of extra/custom logical partitions or `lpmake` super recreation (when `lpmake` is available).
-4. **Super preparation & allocation** *(when super partitions are included — before flashing firmware/boot)*: Extracts `META-INF/zstd` to `/tmp`, unmounts logical partitions, and either recreates `super` LP metadata (`--full-super` when needed) or runs `lptools clear-cow`, optional `lptools unlimited-group`, and automatic removal of extra logical partitions (`--full-super`), then clears old target logical partitions on both slots, creates full-size partitions on `$SLOT`, and creates zero-size placeholder partitions on `$OTHER_SLOT`.
-5. **Firmware flashing**: Flashes any included `firmware/*.img` files to **both** `_a` and `_b` slots.
-6. **System & super flashing**: Flashes boot/system images (`boot`, `dtbo`, `vbmeta`, etc.) to both slots, streams zstd-compressed super partitions to `/dev/block/mapper/<partition>$SLOT`, and remaps the target slot for clean mounting.
-7. **Post-flash verification** *(when `--verify` is `critical` or `all`)*: Flushes caches (`sync`, `drop_caches`, `blockdev --flushbufs`) and verifies flashed partitions against the exact byte size and SHA-256 hashes computed at build time.
-8. **Sync & cleanup**: Flushes write buffers (`sync`) and removes `/tmp/META-INF/zstd` via an `EXIT` trap.
+   - When super partitions are included, validates LP metadata (`lptools free`), compares dynamic LP `super` size vs raw `/dev/block/by-name/super` and package size (warns if shrunk but fits, aborts before any writes if unfit), checks free space (accounting for `--full-super` clean wipe vs partial preservation), and flags `lptools unlimited-group` if the active group cap is tight.
+4. **Super allocation** *(when super partitions are included — before flashing firmware/boot)*: Unmounts logical partitions, runs `lptools clear-cow` (plus optional `lptools unlimited-group`), clears all existing logical partitions (`--full-super`) or only target partitions (default), creates full-size partitions on `$SLOT`, and creates 0-byte placeholders on `$OTHER_SLOT`.
+5. **Firmware, boot & super flashing**: Flashes `firmware/*.img` and boot/system images to both `_a` and `_b`, streams zstd-compressed super partitions to `/dev/block/mapper/<partition>$SLOT`, and remaps `$SLOT`.
+6. **Post-flash verification & cleanup**: Verifies flashed partitions according to `--verify`, runs `sync`, and removes `/tmp/META-INF/zstd` and `/tmp/META-INF/bin` via an `EXIT` trap.
 
 ---
 
