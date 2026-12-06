@@ -28,6 +28,7 @@ WORK_DIR="${TEST_ROOT}/work"
 ZIP_CRITICAL=""
 ZIP_ALL=""
 ZIP_NONE=""
+ZIP_FULL_SUPER=""
 
 PASS_COUNT=0
 FAIL_COUNT=0
@@ -126,9 +127,19 @@ build_fixtures() {
             "$WORK_DIR" "${TEST_ROOT}/stage-${mode}" >/dev/null 2>&1
     done
 
+    "$MKOTA_BIN" \
+        --device "Simulated Phone Pro" \
+        --firmware "SIM-fullsuper" \
+        --codename "SIM6871" \
+        --verify critical \
+        --full-super \
+        --super-group "transsion_dynamic_partitions" \
+        "$WORK_DIR" "${TEST_ROOT}/stage-fullsuper" >/dev/null 2>&1
+
     ZIP_CRITICAL="${WORK_DIR}/SIM-critical-recovery-ab.zip"
     ZIP_ALL="${WORK_DIR}/SIM-all-recovery-ab.zip"
     ZIP_NONE="${WORK_DIR}/SIM-none-recovery-ab.zip"
+    ZIP_FULL_SUPER="${WORK_DIR}/SIM-fullsuper-recovery-ab.zip"
 }
 
 # ---------------------------------------------------------------------------
@@ -313,6 +324,9 @@ first_sec="${SIM_LP_FIRST_SECTOR:-2048}"
 grp_max="${SIM_LP_GROUP_MAX:-14680064}"
 
 printf 'Metadata version: 10.2\n'
+printf 'Metadata max size: 65536 bytes\n'
+printf 'Metadata slot count: 3\n'
+printf 'Header flags: virtual_ab_device\n'
 printf 'Partition table:\n'
 printf -- '------------------------\n'
 phys_sec="$first_sec"
@@ -363,6 +377,35 @@ printf '  Name: cow\n'
 printf '  Maximum size: 0 bytes\n'
 printf '  Flags: none\n'
 printf -- '------------------------\n'
+EOF
+
+    # Mock lpmake (records invocation, generates minimal super_empty image, clears lp_backing)
+    cat > "${mock_bin}/lpmake" <<'EOF'
+#!/usr/bin/env sh
+set -eu
+printf '%s\n' "$*" >> "${SIM_ROOT}/logs/lpmake.log"
+
+if [ "${SIM_LPMAKE_FAIL:-0}" = "1" ]; then
+    exit 1
+fi
+
+out_path=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --output)
+            out_path="$2"
+            shift 2
+            ;;
+        *)
+            shift
+            ;;
+    esac
+done
+
+[ -n "$out_path" ] || exit 1
+printf 'MOCK_SUPER_EMPTY' > "$out_path"
+rm -f "${SIM_ROOT}/lp_backing/"* "${SIM_ROOT}/dev/block/mapper/"*
+exit 0
 EOF
 
     # Mock blockdev
@@ -469,6 +512,8 @@ run_recovery_install() {
         -e "s|/dev/block/by-name|${sim_dir}/dev/block/by-name|g" \
         -e "s|/dev/block/mapper|${sim_dir}/dev/block/mapper|g" \
         -e "s|/tmp/META-INF/zstd|${sim_dir}/tmp/META-INF/zstd|g" \
+        -e "s|/tmp/META-INF/lpmake|${sim_dir}/tmp/META-INF/lpmake|g" \
+        -e "s|/tmp/super_empty.img|${sim_dir}/tmp/super_empty.img|g" \
         -e "s|-d /tmp|-d ${sim_dir}/tmp|g" \
         -e 's|\[ -b |[ -f |g' \
         -e 's|\[ ! -b |[ ! -f |g' \
@@ -761,43 +806,92 @@ test_shrunk_super_still_fits_warns_and_succeeds() {
     assert_files_identical "${WORK_DIR}/system.img" "${sim}/dev/block/mapper/system_a" "system_a flashed"
 }
 
-test_custom_dynamic_partition_removed_on_vol_up() {
-    local sim="${TEST_ROOT}/t_custom_lp_yes"
+test_default_mode_aborts_on_custom_partition_without_prompt() {
+    local sim="${TEST_ROOT}/t_default_custom_abort"
     create_recovery_sandbox "$sim"
 
     # Total LP super = 16 MiB (allocatable 14 MiB), custom partition consumes 13.5 MiB -> only 0.5 MiB left
     truncate -s 14155776 "${sim}/lp_backing/my_product_a"
     ln -sf "${sim}/lp_backing/my_product_a" "${sim}/dev/block/mapper/my_product_a"
 
+    local rc=0
     SIM_VOLUME_KEY="up" \
-        run_recovery_install "$sim" "$ZIP_CRITICAL"
+        run_recovery_install "$sim" "$ZIP_CRITICAL" || rc=$?
 
-    assert_file_contains "${sim}/logs/ui.log" "extra/custom logical partitions" "custom partition prompt logged"
-    assert_file_contains "${sim}/logs/ui.log" "my_product_a" "custom partition name shown"
-    assert_file_contains "${sim}/logs/lptools.log" "remove my_product_a" "lptools removed my_product_a"
-    assert_file_not_contains "${sim}/logs/lptools.log" "unlimited-group" "unlimited-group not called unnecessarily"
-    [[ ! -e "${sim}/lp_backing/my_product_a" ]] || { echo "    FAIL: my_product_a still exists" >&2; return 1; }
-    assert_files_identical "${WORK_DIR}/system.img" "${sim}/dev/block/mapper/system_a" "system_a flashed after cleanup"
+    assert_eq "1" "$rc" "default mode aborted without prompting on custom partition"
+    assert_file_contains "${sim}/logs/ui.log" "my_product_a" "custom partition name logged"
+    assert_file_not_contains "${sim}/logs/ui.log" "Listening to volume keys" "no volume key prompt in default mode"
+    assert_file_not_contains "${sim}/logs/lptools.log" "clear-cow" "no write operations executed"
+    assert_file_not_contains "${sim}/logs/lptools.log" "remove" "no partitions removed"
+    [[ -f "${sim}/lp_backing/my_product_a" ]] || { echo "    FAIL: my_product_a was deleted in default mode" >&2; return 1; }
+    assert_eq "STALE_lk_a" "$(cat "${sim}/dev/block/by-name/lk_a")" "lk_a untouched on abort"
+    assert_eq "STALE_LP"   "$(cat "${sim}/lp_backing/system_a")"    "system_a untouched on abort"
 }
 
-test_custom_dynamic_partition_abort_on_vol_down() {
-    local sim="${TEST_ROOT}/t_custom_lp_no"
+test_full_super_auto_removes_custom_partition_without_prompt() {
+    local sim="${TEST_ROOT}/t_fullsuper_custom_auto"
     create_recovery_sandbox "$sim"
 
     truncate -s 14155776 "${sim}/lp_backing/my_product_a"
     ln -sf "${sim}/lp_backing/my_product_a" "${sim}/dev/block/mapper/my_product_a"
 
-    local rc=0
+    # Even with Vol-, --full-super removes custom partitions automatically without prompting
     SIM_VOLUME_KEY="down" \
-        run_recovery_install "$sim" "$ZIP_CRITICAL" || rc=$?
+        run_recovery_install "$sim" "$ZIP_FULL_SUPER"
 
-    assert_eq "1" "$rc" "aborted when user declined extra partition removal"
-    assert_file_contains "${sim}/logs/ui.log" "You chose to abort flashing." "abort message logged"
+    assert_file_contains "${sim}/logs/ui.log" "Full-super mode: will remove extra/custom logical partitions" "auto-remove logged"
+    assert_file_contains "${sim}/logs/ui.log" "my_product_a" "custom partition name shown"
+    assert_file_not_contains "${sim}/logs/ui.log" "Listening to volume keys" "no volume key prompt in full-super mode"
+    assert_file_contains "${sim}/logs/lptools.log" "remove my_product_a" "lptools removed my_product_a"
+    assert_file_not_contains "${sim}/logs/lptools.log" "unlimited-group" "unlimited-group not called unnecessarily"
+    [[ ! -e "${sim}/lp_backing/my_product_a" ]] || { echo "    FAIL: my_product_a still exists" >&2; return 1; }
+    assert_files_identical "${WORK_DIR}/system.img" "${sim}/dev/block/mapper/system_a" "system_a flashed after auto-cleanup"
+}
+
+test_full_super_recreates_shrunk_super_with_lpmake() {
+    local sim="${TEST_ROOT}/t_fullsuper_recreate_shrunk"
+    create_recovery_sandbox "$sim"
+
+    # Raw super is 16 MiB, LP super is shrunk to 2.5 MiB -> full-super recreates super using lpmake
+    SIM_LP_SUPER_SIZE=2621440 \
+        run_recovery_install "$sim" "$ZIP_FULL_SUPER"
+
+    assert_file_contains "${sim}/logs/ui.log" "full-super mode will recreate super using full raw capacity" "recreate notice logged"
+    assert_file_contains "${sim}/logs/lpmake.log" "--device super:16777216" "lpmake used full raw super size"
+    assert_file_contains "${sim}/logs/lpmake.log" "--group main_a:12582912 --group main_b:12582912" "lpmake preserved groups with active slot first"
+    assert_file_contains "${sim}/logs/lpmake.log" "--virtual-ab" "lpmake preserved virtual-ab flag"
+    [[ ! -e "${sim}/tmp/super_empty.img" ]] || { echo "    FAIL: super_empty.img not cleaned up" >&2; return 1; }
+    assert_files_identical "${WORK_DIR}/lk.img"     "${sim}/dev/block/by-name/lk_a"   "lk_a flashed after recreate"
+    assert_files_identical "${WORK_DIR}/system.img" "${sim}/dev/block/mapper/system_a" "system_a flashed after recreate"
+}
+
+test_full_super_recreates_corrupt_super_with_fallback_group() {
+    local sim="${TEST_ROOT}/t_fullsuper_recreate_corrupt"
+    create_recovery_sandbox "$sim"
+
+    # Corrupt super LP metadata (lptools free fails) -> full-super recreates using --super-group fallback
+    SIM_LPTOOLS_FAIL="free" \
+        run_recovery_install "$sim" "$ZIP_FULL_SUPER"
+
+    assert_file_contains "${sim}/logs/ui.log" "full-super mode will recreate super layout" "corrupt recreate logged"
+    assert_file_contains "${sim}/logs/lpmake.log" "--device super:16777216" "lpmake used full raw super size"
+    assert_file_contains "${sim}/logs/lpmake.log" "--group transsion_dynamic_partitions_a:12582912 --group transsion_dynamic_partitions_b:12582912" "lpmake used --super-group fallback with active slot first"
+    assert_files_identical "${WORK_DIR}/system.img" "${sim}/dev/block/mapper/system_a" "system_a flashed after corrupt recreate"
+}
+
+test_full_super_aborts_before_write_when_lpmake_missing() {
+    local sim="${TEST_ROOT}/t_fullsuper_no_lpmake"
+    create_recovery_sandbox "$sim"
+    rm -f "${sim}/bin/lpmake"
+
+    local rc=0
+    SIM_LP_SUPER_SIZE=2621440 \
+        run_recovery_install "$sim" "$ZIP_FULL_SUPER" || rc=$?
+
+    assert_eq "1" "$rc" "aborted cleanly when lpmake is unavailable"
+    assert_file_contains "${sim}/logs/ui.log" "Flash the stock super.img first" "stock super guidance logged"
     assert_file_not_contains "${sim}/logs/lptools.log" "clear-cow" "no write operations executed"
-    assert_file_not_contains "${sim}/logs/lptools.log" "remove" "no partitions removed"
-    [[ -f "${sim}/lp_backing/my_product_a" ]] || { echo "    FAIL: my_product_a was deleted on abort" >&2; return 1; }
-    assert_eq "STALE_lk_a" "$(cat "${sim}/dev/block/by-name/lk_a")" "lk_a untouched on abort"
-    assert_eq "STALE_LP"   "$(cat "${sim}/lp_backing/system_a")"    "system_a untouched on abort"
+    assert_eq "STALE_lk_a" "$(cat "${sim}/dev/block/by-name/lk_a")" "lk_a untouched"
 }
 
 test_group_max_size_unlocks_with_unlimited_group() {
@@ -829,16 +923,15 @@ test_preflight_fallback_without_lpdump() {
     assert_file_contains "${sim}/logs/ui.log" "smaller than raw super" "binary fallback reported shrunk super"
     assert_file_not_contains "${sim}/logs/lptools.log" "clear-cow" "no write operations executed"
 
-    # Now test custom partition detection via /dev/block/mapper/* without lpdump
+    # Now test custom partition auto-removal via /dev/block/mapper/* without lpdump (--full-super)
     local sim2="${TEST_ROOT}/t_no_lpdump_custom"
     create_recovery_sandbox "$sim2"
-    rm -f "${sim2}/bin/lpdump"
+    rm -f "${sim2}/bin/lpdump" "${sim2}/bin/lpmake"
     write_mock_lp_header "${sim2}/dev/block/by-name/super" 16777216 2048
     truncate -s 14155776 "${sim2}/lp_backing/custom_ext_a"
     ln -sf "${sim2}/lp_backing/custom_ext_a" "${sim2}/dev/block/mapper/custom_ext_a"
 
-    SIM_VOLUME_KEY="up" \
-        run_recovery_install "$sim2" "$ZIP_CRITICAL"
+    run_recovery_install "$sim2" "$ZIP_FULL_SUPER"
 
     assert_file_contains "${sim2}/logs/ui.log" "custom_ext_a" "mapper fallback detected custom_ext_a"
     assert_file_contains "${sim2}/logs/lptools.log" "remove custom_ext_a" "lptools removed custom_ext_a"
@@ -908,8 +1001,11 @@ main() {
     run_test test_super_corrupt_aborts_before_any_write
     run_test test_shrunk_super_does_not_fit_aborts_before_write
     run_test test_shrunk_super_still_fits_warns_and_succeeds
-    run_test test_custom_dynamic_partition_removed_on_vol_up
-    run_test test_custom_dynamic_partition_abort_on_vol_down
+    run_test test_default_mode_aborts_on_custom_partition_without_prompt
+    run_test test_full_super_auto_removes_custom_partition_without_prompt
+    run_test test_full_super_recreates_shrunk_super_with_lpmake
+    run_test test_full_super_recreates_corrupt_super_with_fallback_group
+    run_test test_full_super_aborts_before_write_when_lpmake_missing
     run_test test_group_max_size_unlocks_with_unlimited_group
     run_test test_preflight_fallback_without_lpdump
     run_test test_lptools_create_failure_leaves_firmware_untouched
