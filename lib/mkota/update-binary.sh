@@ -3,10 +3,11 @@
 # Recovery runtime helpers (embedded verbatim into META-INF/.../update-binary)
 #
 # Expected globals defined by the generated header:
-#   OUTFD, ZIPFILE, ROM_DEVICE, ROM_FIRMWARE, ROM_CODENAME, UNMOUNT_POINTS
+#   OUTFD, ZIPFILE, ROM_DEVICE, ROM_FIRMWARE, ROM_CODENAME, UNMOUNT_POINTS,
+#   FULL_SUPER, SUPER_GROUP, HAS_BUNDLED_LPMAKE
 # ---------------------------------------------------------------------------
 
-trap 'rm -f /tmp/META-INF/zstd' EXIT
+trap 'rm -f /tmp/META-INF/zstd /tmp/META-INF/lpmake /tmp/super_empty.img' EXIT
 
 ui_print() {
     printf 'ui_print %s\nui_print\n' "$1" >>"$OUTFD"
@@ -213,6 +214,12 @@ inspect_super_via_lpdump() {
             bdev_name = ""; bdev_first = 0; bdev_size = 0
             grp_name = ""; grp_max = 0
         }
+        /^Metadata max size:/     { meta_max = $4; next }
+        /^Metadata slot count:/   { meta_slots = $4; next }
+        /^Header flags:/ {
+            if ($0 ~ /virtual_ab_device/) meta_vab = 1
+            next
+        }
         /^Partition table:/       { flush_rec(); sec = "part";   next }
         /^Super partition layout:/ { flush_rec(); sec = "layout"; next }
         /^Block device table:/    { flush_rec(); sec = "bdev";   next }
@@ -245,8 +252,45 @@ inspect_super_via_lpdump() {
             }
             next
         }
-        END { flush_rec() }
+        END {
+            flush_rec()
+            if (meta_max > 0 || meta_slots > 0 || meta_vab > 0) {
+                printf "META %.0f %.0f %d\n", meta_max, meta_slots, meta_vab + 0
+            }
+        }
     '
+}
+
+resolve_lpmake_bin() {
+    if [ -x /tmp/META-INF/lpmake ]; then
+        printf '%s\n' "/tmp/META-INF/lpmake"
+        return 0
+    fi
+    if [ "${HAS_BUNDLED_LPMAKE:-0}" = "1" ]; then
+        if unzip -o "$ZIPFILE" META-INF/lpmake -d /tmp >/dev/null 2>&1 \
+            && chmod 0755 /tmp/META-INF/lpmake 2>/dev/null; then
+            printf '%s\n' "/tmp/META-INF/lpmake"
+            return 0
+        fi
+    fi
+    if command -v lpmake >/dev/null 2>&1; then
+        command -v lpmake
+        return 0
+    fi
+    return 1
+}
+
+can_recreate_super() {
+    cand_raw="$1"
+    cand_req="$2"
+    [ "${FULL_SUPER:-0}" = "1" ] || return 1
+    [ -n "$cand_raw" ] || return 1
+    cand_overhead=4194304
+    [ "$cand_raw" -le 8388608 ] && cand_overhead=2097152
+    [ "$cand_raw" -gt "$cand_overhead" ] || return 1
+    [ $((cand_raw - cand_overhead)) -ge "$cand_req" ] || return 1
+    LPMAKE_BIN=$(resolve_lpmake_bin 2>/dev/null) || return 1
+    return 0
 }
 
 inspect_mapper_partitions() {
@@ -274,6 +318,15 @@ check_super_partition() {
 
     EXTRA_SUPER_PARTITIONS=""
     NEED_UNLIMITED_GROUP=0
+    NEED_RECREATE_SUPER=0
+    LPMAKE_BIN=""
+    LP_RAW_SUPER_BYTES=""
+    LP_META_MAX_SIZE=65536
+    LP_META_SLOTS=3
+    LP_VIRTUAL_AB=1
+    LP_GROUP_A=""
+    LP_GROUP_B=""
+    LP_GROUP_SINGLE=""
 
     ui_print "Checking super partition..."
 
@@ -288,14 +341,6 @@ check_super_partition() {
         abort_super_error 1
     fi
 
-    # Read-only lptools check: immediately aborts before any write if LP metadata is broken
-    lp_free_out=$(lptools free 2>&1)
-    check_exit
-    lp_free_bytes=$(printf '%s\n' "$lp_free_out" | sed -n 's/.*[Ff]ree space:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n 1)
-    case "$lp_free_bytes" in
-        ''|*[!0-9]*) lp_free_bytes="" ;;
-    esac
-
     raw_super_bytes=""
     if command -v blockdev >/dev/null 2>&1; then
         raw_super_bytes=$(blockdev --getsize64 "$super_dev" 2>/dev/null || echo "")
@@ -303,6 +348,28 @@ check_super_partition() {
             ''|*[!0-9]*) raw_super_bytes="" ;;
         esac
     fi
+
+    if [ -n "$raw_super_bytes" ] && [ "$raw_super_bytes" -lt "$required_bytes" ]; then
+        ui_print "- Raw super partition ($(format_size_info "$raw_super_bytes")) is smaller than required size ($(format_size_info "$required_bytes"))."
+        abort_super_error 1
+    fi
+
+    # Read-only lptools check: detects corrupt/unreadable LP metadata before any write
+    lp_free_rc=0
+    lp_free_out=$(lptools free 2>&1) || lp_free_rc=$?
+    if [ "$lp_free_rc" -ne 0 ]; then
+        if can_recreate_super "$raw_super_bytes" "$required_bytes"; then
+            ui_print "- Super LP metadata is unreadable (exit $lp_free_rc); full-super mode will recreate super layout."
+            NEED_RECREATE_SUPER=1
+            LP_RAW_SUPER_BYTES="$raw_super_bytes"
+            return 0
+        fi
+        abort_super_error "$lp_free_rc"
+    fi
+    lp_free_bytes=$(printf '%s\n' "$lp_free_out" | sed -n 's/.*[Ff]ree space:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n 1)
+    case "$lp_free_bytes" in
+        ''|*[!0-9]*) lp_free_bytes="" ;;
+    esac
 
     lp_super_bytes=""
     lp_first_sector=""
@@ -325,6 +392,11 @@ check_super_partition() {
             # shellcheck disable=SC2086
             set -- $rec
             case "$1" in
+                META)
+                    [ "${2:-0}" -gt 0 ] && LP_META_MAX_SIZE="$2"
+                    [ "${3:-0}" -gt 0 ] && LP_META_SLOTS="$3"
+                    LP_VIRTUAL_AB="${4:-0}"
+                    ;;
                 BDEV)
                     lp_super_bytes="$2"
                     lp_first_sector="$3"
@@ -332,11 +404,16 @@ check_super_partition() {
                 GROUP)
                     case "$2" in
                         default|cow) ;;
-                        *"$chk_slot")
-                            lp_group_max_bytes="$3"
+                        *_a)
+                            LP_GROUP_A="$2"
+                            [ "$chk_slot" = "_a" ] && lp_group_max_bytes="$3"
                             ;;
-                        *"$chk_other_slot") ;;
+                        *_b)
+                            LP_GROUP_B="$2"
+                            [ "$chk_slot" = "_b" ] && lp_group_max_bytes="$3"
+                            ;;
                         *)
+                            [ -z "$LP_GROUP_SINGLE" ] && LP_GROUP_SINGLE="$2"
                             [ -z "$lp_group_fallback_max" ] && lp_group_fallback_max="$3"
                             ;;
                     esac
@@ -436,13 +513,14 @@ check_super_partition() {
         fi
     fi
 
-    if [ -n "$raw_super_bytes" ] && [ "$raw_super_bytes" -lt "$required_bytes" ]; then
-        ui_print "- Raw super partition ($(format_size_info "$raw_super_bytes")) is smaller than required size ($(format_size_info "$required_bytes"))."
-        abort_super_error 1
-    fi
-
     if [ -n "$lp_allocatable" ]; then
         if [ "$lp_allocatable" -lt "$required_bytes" ]; then
+            if can_recreate_super "$raw_super_bytes" "$required_bytes"; then
+                ui_print "- Dynamic super LP size ($(format_size_info "$lp_super_bytes")) is too small for package ($(format_size_info "$required_bytes")); full-super mode will recreate super using full raw capacity ($(format_size_info "$raw_super_bytes"))."
+                NEED_RECREATE_SUPER=1
+                LP_RAW_SUPER_BYTES="$raw_super_bytes"
+                return 0
+            fi
             if [ -n "$raw_super_bytes" ] && [ "$lp_super_bytes" -lt "$raw_super_bytes" ]; then
                 ui_print "- Dynamic super LP size ($(format_size_info "$lp_super_bytes")) is smaller than raw super ($(format_size_info "$raw_super_bytes")) and cannot fit required size ($(format_size_info "$required_bytes"))."
             else
@@ -466,20 +544,25 @@ check_super_partition() {
     fi
 
     if [ -n "$avail_without_extra" ] && [ "$avail_without_extra" -lt "$required_bytes" ]; then
-        if [ -n "$extra_parts" ] && [ $((avail_without_extra + extra_reclaim)) -ge "$required_bytes" ]; then
-            ui_print "- Insufficient free space in super without removing extra/custom logical partitions."
-            ui_print "  Required : $(format_size_info "$required_bytes")"
-            ui_print "  Available: $(format_size_info "$avail_without_extra") (+$(format_size_info "$extra_reclaim") in extra partitions)"
-            ui_print "  Extra    : $extra_summary"
-            ui_print "- Remove these extra logical partitions to free space and continue flashing?"
-            if ! get_volume_key; then
-                ui_print "- You chose to abort flashing."
-                exit 1
+        if [ "${FULL_SUPER:-0}" = "1" ]; then
+            if [ -n "$extra_parts" ] && [ $((avail_without_extra + extra_reclaim)) -ge "$required_bytes" ]; then
+                ui_print "- Full-super mode: will remove extra/custom logical partitions to free space: $extra_summary"
+                EXTRA_SUPER_PARTITIONS="$extra_parts"
+            elif can_recreate_super "$raw_super_bytes" "$required_bytes"; then
+                ui_print "- Full-super mode: insufficient allocatable free space; will recreate super layout."
+                NEED_RECREATE_SUPER=1
+                LP_RAW_SUPER_BYTES="$raw_super_bytes"
+                return 0
+            else
+                ui_print "- Insufficient free space in super: available $(format_size_info "$avail_without_extra"), required $(format_size_info "$required_bytes")."
+                abort_super_error 1
             fi
-            ui_print "- You chose to remove extra logical partitions and continue flashing."
-            EXTRA_SUPER_PARTITIONS="$extra_parts"
         else
-            ui_print "- Insufficient free space in super: available $(format_size_info "$avail_without_extra"), required $(format_size_info "$required_bytes")."
+            if [ -n "$extra_parts" ]; then
+                ui_print "- Insufficient free space in super due to extra/custom logical partitions: $extra_summary"
+            else
+                ui_print "- Insufficient free space in super: available $(format_size_info "$avail_without_extra"), required $(format_size_info "$required_bytes")."
+            fi
             abort_super_error 1
         fi
     fi
@@ -569,7 +652,86 @@ unmap_logical_partition() {
     lptools unmap "$target_part" >/dev/null 2>&1 || true
 }
 
+recreate_super_metadata() {
+    ui_print "- Recreating dynamic super layout ($(format_size_info "$LP_RAW_SUPER_BYTES"))..."
+
+    # Unmap all mapped logical partitions before rewriting super metadata
+    for mdev in /dev/block/mapper/*; do
+        [ -b "$mdev" ] || continue
+        mname="${mdev##*/}"
+        case "$mname" in
+            control|userdata|metadata|scratch|dm-*|*-verity|*_verity) continue ;;
+        esac
+        case "$mname" in
+            *_a) umount "/${mname%_a}" 2>/dev/null || true ;;
+            *_b) umount "/${mname%_b}" 2>/dev/null || true ;;
+            *)   umount "/${mname}" 2>/dev/null || true ;;
+        esac
+        unmap_logical_partition "$mname"
+    done
+
+    recreate_overhead=4194304
+    [ "$LP_RAW_SUPER_BYTES" -le 8388608 ] && recreate_overhead=2097152
+    group_size=$((LP_RAW_SUPER_BYTES - recreate_overhead))
+
+    meta_max="${LP_META_MAX_SIZE:-65536}"
+    meta_slots="${LP_META_SLOTS:-3}"
+    vab_arg=""
+    [ "${LP_VIRTUAL_AB:-1}" = "1" ] && vab_arg="--virtual-ab"
+
+    # Put active slot's group first so lptools findGroup() selects it reliably.
+    grp1=""
+    grp2=""
+    if [ -n "$LP_GROUP_A" ] && [ -n "$LP_GROUP_B" ]; then
+        if [ "$SLOT" = "_b" ]; then
+            grp1="${LP_GROUP_B}:${group_size}"
+            grp2="${LP_GROUP_A}:${group_size}"
+        else
+            grp1="${LP_GROUP_A}:${group_size}"
+            grp2="${LP_GROUP_B}:${group_size}"
+        fi
+    elif [ -n "$LP_GROUP_SINGLE" ]; then
+        grp1="${LP_GROUP_SINGLE}:${group_size}"
+    else
+        fallback_grp="${SUPER_GROUP:-main}"
+        case "$fallback_grp" in
+            main)
+                grp1="main:${group_size}"
+                ;;
+            *_a|*_b)
+                grp_base="${fallback_grp%_?}"
+                grp1="${grp_base}${SLOT}:${group_size}"
+                grp2="${grp_base}${OTHER_SLOT}:${group_size}"
+                ;;
+            *)
+                grp1="${fallback_grp}${SLOT}:${group_size}"
+                grp2="${fallback_grp}${OTHER_SLOT}:${group_size}"
+                ;;
+        esac
+    fi
+
+    set -- \
+        --metadata-size "$meta_max" \
+        --super-name super \
+        --metadata-slots "$meta_slots" \
+        --device "super:${LP_RAW_SUPER_BYTES}"
+    [ -n "$vab_arg" ] && set -- "$@" "$vab_arg"
+    set -- "$@" --group "$grp1"
+    [ -n "$grp2" ] && set -- "$@" --group "$grp2"
+    set -- "$@" --output /tmp/super_empty.img
+
+    "$LPMAKE_BIN" "$@" || check_exit
+    dd if=/tmp/super_empty.img of=/dev/block/by-name/super bs=4096 conv=notrunc 2>/dev/null || check_exit
+    rm -f /tmp/super_empty.img
+    sync
+}
+
 prepare_super_partitions() {
+    if [ "${NEED_RECREATE_SUPER:-0}" = "1" ]; then
+        recreate_super_metadata
+        return 0
+    fi
+
     lptools clear-cow || check_exit
 
     if [ "${NEED_UNLIMITED_GROUP:-0}" = "1" ]; then
