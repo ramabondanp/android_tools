@@ -153,6 +153,9 @@ create_recovery_sandbox() {
         done
     done
 
+    # Pre-create virtual raw super block device (16 MiB default)
+    truncate -s 16777216 "${sim_dir}/dev/block/by-name/super"
+
     # Pre-create stale logical partitions to verify lptools clear removes them
     for part in system tr_mi; do
         for slot in _a _b; do
@@ -162,6 +165,34 @@ create_recovery_sandbox() {
     done
 
     install_mock_tools "$sim_dir"
+}
+
+# Write a minimal valid AOSP LpMetadataGeometry + LpMetadataHeader + LpMetadataBlockDevice[0]
+# into a mock super file to test the pure-POSIX binary fallback when lpdump is absent.
+write_mock_lp_header() {
+    local target="$1"
+    local lp_size="$2"
+    local first_sector="${3:-2048}"
+
+    python3 - "$target" "$lp_size" "$first_sector" <<'PY'
+import struct, sys
+path, lp_size, first_sec = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+with open(path, "r+b") as f:
+    # LpMetadataGeometry at offset 4096
+    f.seek(4096)
+    f.write(struct.pack("<II", 0x616c4467, 52))
+    f.seek(4096 + 40)
+    f.write(struct.pack("<III", 65536, 2, 4096))
+    # LpMetadataHeader (v10.0, header_size=128) at offset 12288
+    f.seek(12288)
+    f.write(struct.pack("<IHHI", 0x414c5030, 10, 0, 128))
+    # block_devices descriptor at +116: offset=0, num_entries=1, entry_size=64
+    f.seek(12288 + 116)
+    f.write(struct.pack("<III", 0, 1, 64))
+    # LpMetadataBlockDevice[0] at 12288 + 128
+    f.seek(12288 + 128)
+    f.write(struct.pack("<QIIQ36sI", first_sec, 1048576, 0, lp_size, b"super", 0))
+PY
 }
 
 install_mock_tools() {
@@ -208,6 +239,36 @@ backing="${SIM_ROOT}/lp_backing/${part}"
 mapper="${SIM_ROOT}/dev/block/mapper/${part}"
 
 case "$cmd" in
+    free)
+        if [ -n "${SIM_LPTOOLS_FREE_OVERRIDE:-}" ]; then
+            printf 'Free space: %s\n' "$SIM_LPTOOLS_FREE_OVERRIDE"
+            exit 0
+        fi
+        lp_size="${SIM_LP_SUPER_SIZE:-16777216}"
+        first_sec="${SIM_LP_FIRST_SECTOR:-2048}"
+        overhead=$((first_sec * 512 * 2))
+        alloc=$((lp_size - overhead))
+        [ "$alloc" -lt 0 ] && alloc=0
+        used=0
+        for f in "${SIM_ROOT}/lp_backing/"*; do
+            [ -f "$f" ] || continue
+            fsize=$(stat -c %s "$f")
+            used=$((used + fsize))
+        done
+        free_space=$((alloc - used))
+        [ "$free_space" -lt 0 ] && free_space=0
+        if [ -n "${SIM_LP_GROUP_MAX:-}" ] && [ "$SIM_LP_GROUP_MAX" -gt 0 ] && [ ! -f "${SIM_ROOT}/logs/unlimited_group" ]; then
+            grp_free=$((SIM_LP_GROUP_MAX - used))
+            [ "$grp_free" -lt 0 ] && grp_free=0
+            [ "$grp_free" -lt "$free_space" ] && free_space="$grp_free"
+        fi
+        printf 'Free space: %s\n' "$free_space"
+        exit 0
+        ;;
+    unlimited-group)
+        : > "${SIM_ROOT}/logs/unlimited_group"
+        exit 0
+        ;;
     clear-cow)
         exit 0
         ;;
@@ -237,6 +298,73 @@ case "$cmd" in
 esac
 EOF
 
+    # Mock lpdump (models AOSP lpdump output from lp_backing + SIM_LP_* vars)
+    cat > "${mock_bin}/lpdump" <<'EOF'
+#!/usr/bin/env sh
+set -eu
+printf '%s\n' "$*" >> "${SIM_ROOT}/logs/lpdump.log"
+
+if [ "${SIM_LPDUMP_FAIL:-0}" = "1" ]; then
+    exit 1
+fi
+
+lp_size="${SIM_LP_SUPER_SIZE:-16777216}"
+first_sec="${SIM_LP_FIRST_SECTOR:-2048}"
+grp_max="${SIM_LP_GROUP_MAX:-14680064}"
+
+printf 'Metadata version: 10.2\n'
+printf 'Partition table:\n'
+printf -- '------------------------\n'
+phys_sec="$first_sec"
+for f in "${SIM_ROOT}/lp_backing/"*; do
+    [ -f "$f" ] || continue
+    pname="${f##*/}"
+    fsize=$(stat -c %s "$f")
+    printf '  Name: %s\n' "$pname"
+    case "$pname" in
+        *-cow|*_cow) printf '  Group: cow\n' ;;
+        *_b)         printf '  Group: main_b\n' ;;
+        *)           printf '  Group: main_a\n' ;;
+    esac
+    printf '  Attributes: readonly\n'
+    printf '  Extents:\n'
+    if [ "$fsize" -gt 0 ]; then
+        sectors=$(((fsize + 511) / 512))
+        last_sec=$((sectors - 1))
+        printf '    0 .. %s linear super %s\n' "$last_sec" "$phys_sec"
+        phys_sec=$((phys_sec + sectors))
+    fi
+    printf -- '------------------------\n'
+done
+
+printf 'Block device table:\n'
+printf -- '------------------------\n'
+printf '  Partition name: super\n'
+printf '  First sector: %s\n' "$first_sec"
+printf '  Size: %s bytes\n' "$lp_size"
+printf '  Flags: none\n'
+printf -- '------------------------\n'
+
+printf 'Group table:\n'
+printf -- '------------------------\n'
+printf '  Name: default\n'
+printf '  Maximum size: 0 bytes\n'
+printf '  Flags: none\n'
+printf -- '------------------------\n'
+printf '  Name: main_a\n'
+printf '  Maximum size: %s bytes\n' "$grp_max"
+printf '  Flags: none\n'
+printf -- '------------------------\n'
+printf '  Name: main_b\n'
+printf '  Maximum size: %s bytes\n' "$grp_max"
+printf '  Flags: none\n'
+printf -- '------------------------\n'
+printf '  Name: cow\n'
+printf '  Maximum size: 0 bytes\n'
+printf '  Flags: none\n'
+printf -- '------------------------\n'
+EOF
+
     # Mock blockdev
     cat > "${mock_bin}/blockdev" <<'EOF'
 #!/usr/bin/env sh
@@ -246,11 +374,25 @@ case "$1" in
         exit 0
         ;;
     --getsize64)
-        if [ -n "${SIM_BLOCKDEV_SIZE_OVERRIDE:-}" ]; then
-            printf '%s\n' "$SIM_BLOCKDEV_SIZE_OVERRIDE"
-        else
-            stat -L -c %s "$2"
-        fi
+        case "$2" in
+            */by-name/super)
+                if [ -n "${SIM_RAW_SUPER_SIZE:-}" ]; then
+                    printf '%s\n' "$SIM_RAW_SUPER_SIZE"
+                else
+                    stat -L -c %s "$2"
+                fi
+                ;;
+            */mapper/*)
+                if [ -n "${SIM_BLOCKDEV_SIZE_OVERRIDE:-}" ]; then
+                    printf '%s\n' "$SIM_BLOCKDEV_SIZE_OVERRIDE"
+                else
+                    stat -L -c %s "$2"
+                fi
+                ;;
+            *)
+                stat -L -c %s "$2"
+                ;;
+        esac
         ;;
     *)
         exit 1
@@ -572,6 +714,174 @@ test_sparse_image_rejected() {
     assert_file_contains "$out_log" "Android sparse image detected" "sparse image error logged"
 }
 
+test_super_corrupt_aborts_before_any_write() {
+    local sim="${TEST_ROOT}/t_super_corrupt"
+    create_recovery_sandbox "$sim"
+
+    local rc=0
+    SIM_LPTOOLS_FAIL="free" \
+        run_recovery_install "$sim" "$ZIP_CRITICAL" || rc=$?
+
+    assert_eq "1" "$rc" "aborted on corrupt super metadata"
+    assert_file_contains "${sim}/logs/ui.log" "There may be an issue with your super partition" "super error reported"
+    assert_file_not_contains "${sim}/logs/lptools.log" "clear-cow" "clear-cow did not run"
+    assert_file_not_contains "${sim}/logs/lptools.log" "remove" "existing logical partitions were not removed"
+    assert_eq "STALE_lk_a"   "$(cat "${sim}/dev/block/by-name/lk_a")"   "lk_a untouched"
+    assert_eq "STALE_boot_a" "$(cat "${sim}/dev/block/by-name/boot_a")" "boot_a untouched"
+    assert_eq "STALE_LP"     "$(cat "${sim}/lp_backing/system_a")"      "system_a untouched"
+}
+
+test_shrunk_super_does_not_fit_aborts_before_write() {
+    local sim="${TEST_ROOT}/t_shrunk_too_small"
+    create_recovery_sandbox "$sim"
+
+    # Raw super is 16 MiB, LP super is shrunk to 2.5 MiB (allocatable ~0.5 MiB < ~1.01 MiB required)
+    local rc=0
+    SIM_LP_SUPER_SIZE=2621440 \
+        run_recovery_install "$sim" "$ZIP_CRITICAL" || rc=$?
+
+    assert_eq "1" "$rc" "aborted when shrunk super cannot fit package"
+    assert_file_contains "${sim}/logs/ui.log" "smaller than raw super" "shrunk super mismatch reported"
+    assert_file_contains "${sim}/logs/ui.log" "Flash the stock super.img first" "stock super guidance logged"
+    assert_file_not_contains "${sim}/logs/lptools.log" "clear-cow" "no write operations executed"
+    assert_eq "STALE_lk_a" "$(cat "${sim}/dev/block/by-name/lk_a")" "lk_a untouched"
+    assert_eq "STALE_LP"   "$(cat "${sim}/lp_backing/system_a")"    "system_a untouched"
+}
+
+test_shrunk_super_still_fits_warns_and_succeeds() {
+    local sim="${TEST_ROOT}/t_shrunk_fits"
+    create_recovery_sandbox "$sim"
+
+    # Raw super is 16 MiB, LP super is shrunk to 8 MiB (allocatable 6 MiB >= ~1.01 MiB required)
+    SIM_LP_SUPER_SIZE=8388608 SIM_LP_GROUP_MAX=6291456 \
+        run_recovery_install "$sim" "$ZIP_CRITICAL"
+
+    assert_file_contains "${sim}/logs/ui.log" "continuing because package fits" "non-fatal shrunk super warning logged"
+    assert_files_identical "${WORK_DIR}/lk.img"     "${sim}/dev/block/by-name/lk_a"   "lk_a flashed"
+    assert_files_identical "${WORK_DIR}/system.img" "${sim}/dev/block/mapper/system_a" "system_a flashed"
+}
+
+test_custom_dynamic_partition_removed_on_vol_up() {
+    local sim="${TEST_ROOT}/t_custom_lp_yes"
+    create_recovery_sandbox "$sim"
+
+    # Total LP super = 16 MiB (allocatable 14 MiB), custom partition consumes 13.5 MiB -> only 0.5 MiB left
+    truncate -s 14155776 "${sim}/lp_backing/my_product_a"
+    ln -sf "${sim}/lp_backing/my_product_a" "${sim}/dev/block/mapper/my_product_a"
+
+    SIM_VOLUME_KEY="up" \
+        run_recovery_install "$sim" "$ZIP_CRITICAL"
+
+    assert_file_contains "${sim}/logs/ui.log" "extra/custom logical partitions" "custom partition prompt logged"
+    assert_file_contains "${sim}/logs/ui.log" "my_product_a" "custom partition name shown"
+    assert_file_contains "${sim}/logs/lptools.log" "remove my_product_a" "lptools removed my_product_a"
+    assert_file_not_contains "${sim}/logs/lptools.log" "unlimited-group" "unlimited-group not called unnecessarily"
+    [[ ! -e "${sim}/lp_backing/my_product_a" ]] || { echo "    FAIL: my_product_a still exists" >&2; return 1; }
+    assert_files_identical "${WORK_DIR}/system.img" "${sim}/dev/block/mapper/system_a" "system_a flashed after cleanup"
+}
+
+test_custom_dynamic_partition_abort_on_vol_down() {
+    local sim="${TEST_ROOT}/t_custom_lp_no"
+    create_recovery_sandbox "$sim"
+
+    truncate -s 14155776 "${sim}/lp_backing/my_product_a"
+    ln -sf "${sim}/lp_backing/my_product_a" "${sim}/dev/block/mapper/my_product_a"
+
+    local rc=0
+    SIM_VOLUME_KEY="down" \
+        run_recovery_install "$sim" "$ZIP_CRITICAL" || rc=$?
+
+    assert_eq "1" "$rc" "aborted when user declined extra partition removal"
+    assert_file_contains "${sim}/logs/ui.log" "You chose to abort flashing." "abort message logged"
+    assert_file_not_contains "${sim}/logs/lptools.log" "clear-cow" "no write operations executed"
+    assert_file_not_contains "${sim}/logs/lptools.log" "remove" "no partitions removed"
+    [[ -f "${sim}/lp_backing/my_product_a" ]] || { echo "    FAIL: my_product_a was deleted on abort" >&2; return 1; }
+    assert_eq "STALE_lk_a" "$(cat "${sim}/dev/block/by-name/lk_a")" "lk_a untouched on abort"
+    assert_eq "STALE_LP"   "$(cat "${sim}/lp_backing/system_a")"    "system_a untouched on abort"
+}
+
+test_group_max_size_unlocks_with_unlimited_group() {
+    local sim="${TEST_ROOT}/t_group_unlock"
+    create_recovery_sandbox "$sim"
+
+    # Total LP super = 16 MiB (enough), but group max size = 512 KiB (< ~1.01 MiB required)
+    SIM_LP_GROUP_MAX=524288 \
+        run_recovery_install "$sim" "$ZIP_CRITICAL"
+
+    assert_file_contains "${sim}/logs/ui.log" "will unlock group limit" "group unlock notice logged"
+    assert_file_contains "${sim}/logs/lptools.log" "unlimited-group" "lptools unlimited-group called"
+    assert_files_identical "${WORK_DIR}/system.img" "${sim}/dev/block/mapper/system_a" "system_a flashed after group unlock"
+}
+
+test_preflight_fallback_without_lpdump() {
+    local sim="${TEST_ROOT}/t_no_lpdump"
+    create_recovery_sandbox "$sim"
+    rm -f "${sim}/bin/lpdump"
+
+    # Write a real binary LP header showing shrunk 2.5 MiB super on 16 MiB raw super
+    write_mock_lp_header "${sim}/dev/block/by-name/super" 2621440 2048
+
+    local rc=0
+    SIM_LP_SUPER_SIZE=2621440 \
+        run_recovery_install "$sim" "$ZIP_CRITICAL" || rc=$?
+
+    assert_eq "1" "$rc" "binary LP fallback detected shrunk super without lpdump"
+    assert_file_contains "${sim}/logs/ui.log" "smaller than raw super" "binary fallback reported shrunk super"
+    assert_file_not_contains "${sim}/logs/lptools.log" "clear-cow" "no write operations executed"
+
+    # Now test custom partition detection via /dev/block/mapper/* without lpdump
+    local sim2="${TEST_ROOT}/t_no_lpdump_custom"
+    create_recovery_sandbox "$sim2"
+    rm -f "${sim2}/bin/lpdump"
+    write_mock_lp_header "${sim2}/dev/block/by-name/super" 16777216 2048
+    truncate -s 14155776 "${sim2}/lp_backing/custom_ext_a"
+    ln -sf "${sim2}/lp_backing/custom_ext_a" "${sim2}/dev/block/mapper/custom_ext_a"
+
+    SIM_VOLUME_KEY="up" \
+        run_recovery_install "$sim2" "$ZIP_CRITICAL"
+
+    assert_file_contains "${sim2}/logs/ui.log" "custom_ext_a" "mapper fallback detected custom_ext_a"
+    assert_file_contains "${sim2}/logs/lptools.log" "remove custom_ext_a" "lptools removed custom_ext_a"
+    assert_files_identical "${WORK_DIR}/system.img" "${sim2}/dev/block/mapper/system_a" "system_a flashed via mapper fallback"
+}
+
+test_lptools_create_failure_leaves_firmware_untouched() {
+    local sim="${TEST_ROOT}/t_create_fail_safe"
+    create_recovery_sandbox "$sim"
+
+    local rc=0
+    SIM_LPTOOLS_FAIL="create" \
+        run_recovery_install "$sim" "$ZIP_CRITICAL" || rc=$?
+
+    assert_eq "1" "$rc" "aborted on lptools create failure"
+    assert_file_contains "${sim}/logs/ui.log" "Exit status 42 detected" "check_exit reported exit status"
+    assert_eq "STALE_lk_a"   "$(cat "${sim}/dev/block/by-name/lk_a")"   "lk_a untouched when super alloc fails"
+    assert_eq "STALE_lk_b"   "$(cat "${sim}/dev/block/by-name/lk_b")"   "lk_b untouched when super alloc fails"
+    assert_eq "STALE_boot_a" "$(cat "${sim}/dev/block/by-name/boot_a")" "boot_a untouched when super alloc fails"
+}
+
+test_firmware_only_zip_skips_lptools() {
+    local fw_dir="${TEST_ROOT}/fw_only_work"
+    mkdir -p "$fw_dir"
+    cp "${WORK_DIR}/lk.img" "${WORK_DIR}/boot.img" "$fw_dir/"
+
+    "$MKOTA_BIN" \
+        --device "Simulated Phone Pro" \
+        --firmware "SIM-fwonly" \
+        --codename "SIM6871" \
+        --verify critical \
+        "$fw_dir" "${TEST_ROOT}/stage-fwonly" >/dev/null 2>&1
+
+    local sim="${TEST_ROOT}/t_fw_only"
+    create_recovery_sandbox "$sim"
+
+    run_recovery_install "$sim" "${fw_dir}/SIM-fwonly-recovery-ab.zip"
+
+    [[ ! -f "${sim}/logs/lptools.log" ]] || { echo "    FAIL: lptools ran for firmware/boot-only ZIP" >&2; return 1; }
+    assert_files_identical "${WORK_DIR}/lk.img"   "${sim}/dev/block/by-name/lk_a"   "lk_a flashed"
+    assert_files_identical "${WORK_DIR}/boot.img" "${sim}/dev/block/by-name/boot_b" "boot_b flashed"
+}
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -595,6 +905,15 @@ main() {
     run_test test_device_match_via_fallback_prop_when_device_differs
     run_test test_lptools_transient_unmap_busy_retries
     run_test test_sparse_image_rejected
+    run_test test_super_corrupt_aborts_before_any_write
+    run_test test_shrunk_super_does_not_fit_aborts_before_write
+    run_test test_shrunk_super_still_fits_warns_and_succeeds
+    run_test test_custom_dynamic_partition_removed_on_vol_up
+    run_test test_custom_dynamic_partition_abort_on_vol_down
+    run_test test_group_max_size_unlocks_with_unlimited_group
+    run_test test_preflight_fallback_without_lpdump
+    run_test test_lptools_create_failure_leaves_firmware_untouched
+    run_test test_firmware_only_zip_skips_lptools
 
     printf '\nSummary: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
     (( FAIL_COUNT == 0 ))
