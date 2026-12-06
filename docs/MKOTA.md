@@ -186,7 +186,8 @@ Inside the ZIP:
 <FIRMWARE>-recovery-ab.zip
 ├── META-INF/
 │   ├── com/google/android/update-binary
-│   └── zstd
+│   ├── zstd
+│   └── lpmake              (optional, bundled with --full-super if bin/lpmake-arm64 exists)
 ├── firmware/
 │   └── <firmware>.img
 ├── <boot/system>.img
@@ -200,6 +201,64 @@ Inside the ZIP:
 3. Install the ZIP as usual.
 
 #### What happens during installation on the device
+
+```mermaid
+flowchart TD
+    Start(["Start recovery ZIP install"]) --> Banner["print_banner"]
+    Banner --> DevCheck{"check_device: CODENAME matches?"}
+    DevCheck -- "No: Vol-" --> Abort0(["Abort (0 writes)"])
+    DevCheck -- "No: Vol+ override" --> Slot
+    DevCheck -- "Yes" --> Slot{"detect_boot_slot: _a or _b?"}
+    Slot -- "Unknown" --> Abort0
+    Slot -- "Valid (_a / _b)" --> PreflightAB
+
+    subgraph Preflight ["1. Read-Only Pre-Flight Checks (0 writes to device)"]
+        PreflightAB{"check_block_devices_ab: all _a and _b targets exist?"}
+        PreflightAB -- "Missing" --> AbortPF(["Abort (0 writes)"])
+        PreflightAB -- "OK" --> HasSuper{"ZIP contains super partitions?"}
+        HasSuper -- "Yes" --> RawCheck{"Raw super >= required size?"}
+        RawCheck -- "No" --> AbortPF
+        RawCheck -- "Yes" --> LPCheck{"LP metadata readable and fits?"}
+        LPCheck -- "Fits (or shrunk but fits with warning)" --> SpaceCheck{"Free space >= required?"}
+        LPCheck -- "Corrupt or shrunk and does not fit" --> FullRecreate{"--full-super and lpmake available?"}
+        FullRecreate -- "Yes" --> MarkRecreate["Schedule lpmake super recreate"]
+        FullRecreate -- "No" --> AbortPF
+        SpaceCheck -- "Yes" --> GroupCheck["Check group max size (schedule unlimited-group if tight)"]
+        SpaceCheck -- "No: insufficient free space" --> FullExtra{"--full-super enabled?"}
+        FullExtra -- "Yes: extra LP reclaimable" --> MarkExtra["Schedule auto-remove extra/custom partitions"]
+        FullExtra -- "Yes: lpmake fallback" --> MarkRecreate
+        FullExtra -- "No" --> AbortPF
+        MarkExtra --> GroupCheck
+    end
+
+    HasSuper -- "No (firmware/boot only)" --> FlashFW
+    MarkRecreate --> Setup
+    GroupCheck --> Setup
+
+    subgraph SuperAlloc ["2. Super Preparation & Allocation (before firmware/boot)"]
+        Setup["extract_zstd + unmount_partitions"] --> PrepMode{"Recreate super scheduled?"}
+        PrepMode -- "Yes" --> Recreate["lpmake super_empty.img -> write super"]
+        PrepMode -- "No" --> ClearCow["lptools clear-cow (+ optional unlimited-group and extra LP removal)"]
+        Recreate --> ClearTarget["clear_logical_partitions (_a and _b)"]
+        ClearCow --> ClearTarget
+        ClearTarget --> CreateLP["create_logical_partitions ($SLOT full size, $OTHER_SLOT 0 B)"]
+    end
+
+    CreateLP --> FlashFW
+
+    subgraph FlashVerify ["3. Partition Flashing & Verification"]
+        FlashFW["Flash firmware/*.img to both _a and _b (if present)"] --> FlashSys["Flash boot/system/*.img to both _a and _b (if present)"]
+        FlashSys --> FlashSuper["Stream *.img.zst to /dev/block/mapper/*$SLOT + remap (if super)"]
+        FlashSuper --> Verify{"--verify mode"}
+        Verify -- "critical" --> VerCrit["SHA-256 on firmware/boot (_a and _b) + super size check"]
+        Verify -- "all" --> VerAll["SHA-256 on all flashed partitions (including super)"]
+        Verify -- "none" --> Cleanup
+        VerCrit --> Cleanup["sync + EXIT trap cleanup (/tmp/META-INF/*)"]
+        VerAll --> Cleanup
+    end
+
+    Cleanup --> Done(["Install Complete"])
+```
 
 1. **Device verification (`check_device`)**: Checks `CODENAME` against the device's build properties. If it does not match, recovery pauses and asks you to confirm with the hardware volume keys (**Volume `+`** = continue, **Volume `-`** = abort).
 2. **Slot detection**: Detects the active A/B boot slot (`_a` or `_b`) and validates it before touching any partition.
