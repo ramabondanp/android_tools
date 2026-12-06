@@ -96,17 +96,11 @@ _build_unmount_points() {
 }
 
 _emit_header() {
-    local escaped_device escaped_firmware escaped_codename escaped_super_group unmount_points
-    local has_bundled_lpmake=0
+    local escaped_device escaped_firmware escaped_codename unmount_points
     escaped_device="$(escape_sh_double_quoted "$DEVICE")"
     escaped_firmware="$(escape_sh_double_quoted "$FIRMWARE")"
     escaped_codename="$(escape_sh_double_quoted "$CODENAME")"
-    escaped_super_group="$(escape_sh_double_quoted "$SUPER_GROUP")"
     unmount_points="$(_build_unmount_points)"
-
-    if (( FULL_SUPER && ${#FOUND_SUPER_PARTITIONS[@]} > 0 )) && [[ -f "${SCRIPT_DIR}/lpmake-arm64" ]]; then
-        has_bundled_lpmake=1
-    fi
 
     cat <<EOF
 #!/sbin/sh
@@ -120,8 +114,6 @@ ROM_FIRMWARE="${escaped_firmware}"
 ROM_CODENAME="${escaped_codename}"
 UNMOUNT_POINTS="${unmount_points}"
 FULL_SUPER="${FULL_SUPER}"
-SUPER_GROUP="${escaped_super_group}"
-HAS_BUNDLED_LPMAKE="${has_bundled_lpmake}"
 
 EOF
 
@@ -174,9 +166,8 @@ _emit_preflight_checks() {
 _emit_runtime_setup() {
     (( ${#FOUND_SUPER_PARTITIONS[@]} > 0 )) || return 0
 
-    printf '\n# Environment setup\n'
-    printf 'extract_zstd\n'
-    printf 'unmount_partitions\n'
+    printf '\n# Extract bundled recovery tools (/tmp only)\n'
+    printf 'setup_recovery_tools\n'
 }
 
 _emit_super_allocation() {
@@ -189,6 +180,7 @@ _emit_super_allocation() {
     done
 
     printf '\n# Prepare dynamic super partition (before flashing firmware/boot)\n'
+    printf 'unmount_partitions\n'
     printf 'prepare_super_partitions\n'
 
     printf '\n# Clear existing logical partitions\n'
@@ -267,8 +259,8 @@ EOF
 emit_update_binary() {
     _emit_header
     _emit_installation_preamble
-    _emit_preflight_checks
     _emit_runtime_setup
+    _emit_preflight_checks
     _emit_super_allocation
     _emit_firmware_flashing
     _emit_system_and_super_flashing

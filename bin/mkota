@@ -51,7 +51,7 @@ print_start_banner() {
         "Verify  : ${VERIFY}"
     )
     if (( FULL_SUPER )); then
-        lines+=("Super   : full (group: ${SUPER_GROUP})")
+        lines+=("Super   : full")
     fi
     lines+=("AutoScript by ramabondanp")
     print_box_banner "$STDOUT_BLUE" "${lines[@]}"
@@ -109,16 +109,19 @@ stage_zstd_binary() {
     chmod 0755 "$zstd_dest"           || die "Failed to set permissions on zstd binary"
 }
 
-stage_lpmake_binary() {
+stage_optional_recovery_tools() {
     local stage_dir="$1"
-    (( FULL_SUPER && ${#FOUND_SUPER_PARTITIONS[@]} > 0 )) || return 0
+    (( ${#FOUND_SUPER_PARTITIONS[@]} > 0 )) || return 0
 
-    local lpmake_source="${SCRIPT_DIR}/lpmake-arm64"
-    [[ -f "$lpmake_source" ]] || return 0
-
-    local lpmake_dest="${stage_dir}/META-INF/lpmake"
-    cp -- "$lpmake_source" "$lpmake_dest" || die "Failed to copy lpmake binary"
-    chmod 0755 "$lpmake_dest"             || die "Failed to set permissions on lpmake binary"
+    local bin_dir="${stage_dir}/META-INF/bin"
+    local tool src
+    for tool in lptools lpdump; do
+        src="${SCRIPT_DIR}/${tool}-arm64"
+        [[ -f "$src" ]] || continue
+        mkdir -p -- "$bin_dir" || die "Failed to create recovery bin directory: $bin_dir"
+        cp -- "$src" "${bin_dir}/${tool}" || die "Failed to copy ${tool}-arm64 binary"
+        chmod 0755 "${bin_dir}/${tool}"   || die "Failed to set permissions on ${tool} binary"
+    done
 }
 
 start_super_compression() {
@@ -233,7 +236,7 @@ build_rom() {
     collect_verification_hashes "$WORK_DIR"
     stage_update_binary "$STAGE_DIR"
     stage_zstd_binary "$STAGE_DIR"
-    stage_lpmake_binary "$STAGE_DIR"
+    stage_optional_recovery_tools "$STAGE_DIR"
     stage_image_group "firmware images" "$WORK_DIR" "${STAGE_DIR}/firmware" "${FIRMWARES[@]}"
     stage_image_group "system images" "$WORK_DIR" "$STAGE_DIR" "${SYSTEMS[@]}"
     wait_for_background_jobs
