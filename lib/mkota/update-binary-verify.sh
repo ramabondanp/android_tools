@@ -70,14 +70,14 @@ verify_super_sanity() {
     partition_name="${dest##*/}"
 
     if ! wait_for_block_device "$dest"; then
-        ui_print "Error: Super partition $partition_name not mapped after flashing ($dest)"
+        ui_print "Error: Logical partition $partition_name not mapped after flashing ($dest)"
         exit 1
     fi
 
     if command -v blockdev >/dev/null 2>&1; then
         actual_size=$(blockdev --getsize64 "$dest" 2>/dev/null || echo "")
         if [ -n "$actual_size" ] && [ "$actual_size" -lt "$expected_size" ]; then
-            ui_print "Error: Super partition $partition_name size mismatch (device: $actual_size < image: $expected_size)"
+            ui_print "Error: Logical partition $partition_name size mismatch (device: $actual_size < image: $expected_size)"
             exit 1
         fi
     fi

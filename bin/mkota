@@ -5,7 +5,7 @@ set -euo pipefail
 # mkota — Flashable ROM package builder
 #
 # Assembles a recovery-flashable A/B ROM zip from extracted partition images,
-# compressing logical super partitions with zstd and generating a POSIX sh
+# compressing logical partitions with zstd and generating a POSIX sh
 # META-INF/com/google/android/update-binary installer script.
 # ---------------------------------------------------------------------------
 

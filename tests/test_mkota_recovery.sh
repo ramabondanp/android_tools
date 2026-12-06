@@ -646,8 +646,8 @@ test_super_size_mismatch_detected() {
     SIM_BLOCKDEV_SIZE_OVERRIDE="512" \
         run_recovery_install "$sim" "$ZIP_CRITICAL" || rc=$?
 
-    assert_eq "1" "$rc" "aborted on undersized super partition"
-    assert_file_contains "${sim}/logs/ui.log" "Super partition system_a size mismatch" "size mismatch logged"
+    assert_eq "1" "$rc" "aborted on undersized logical partition"
+    assert_file_contains "${sim}/logs/ui.log" "Logical partition system_a size mismatch" "size mismatch logged"
 }
 
 test_lptools_failure_triggers_check_exit() {
