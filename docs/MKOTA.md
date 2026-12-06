@@ -4,7 +4,7 @@
 
 It automatically:
 
-- Compresses dynamic `super` partitions with `zstd` (stored without double-compression inside the ZIP).
+- Compresses logical partitions (inside `super`) with `zstd` (stored without double-compression inside the ZIP).
 - Bundles prebuilt static ARM64 recovery binaries (`bin/zstd-arm64`, `bin/lptools-arm64`, and `bin/lpdump-arm64`) for self-contained on-device decompression, pre-flight inspection, and dynamic partition management.
 - Generates a POSIX `/sbin/sh` `META-INF/com/google/android/update-binary` installer script tailored to the exact images present in your working directory.
 
@@ -73,8 +73,8 @@ Verify your `work_dir` contains `.img` files directly at the top level (no neste
 ```
 
 Only the `.img` files present in `work_dir` are packaged and flashed. You can build:
-- A **full ROM** (firmware + boot/system + super partitions)
-- A **system/super-only ROM** (e.g., `boot.img` + `system.img` + `vendor.img`)
+- A **full ROM** (firmware + boot/system + logical partitions)
+- A **system/logical-only ROM** (e.g., `boot.img` + `system.img` + `vendor.img`)
 - A **boot or firmware-only package** (e.g., `boot.img`, `dtbo.img`, `lk.img`)
 
 ### 3. Configure device metadata
@@ -131,8 +131,8 @@ By default, `mkota` embeds post-flash verification into `update-binary`. You can
 
 | Mode | What it verifies on-device | Speed |
 | :--- | :--- | :--- |
-| `critical` *(default)* | Full SHA-256 on all firmware & boot/vbmeta partitions (`_a` and `_b`), plus block-device mapping & size check (`blockdev --getsize64`) on all super partitions | Fast (~1–2s) |
-| `all` | Full SHA-256 on **every** flashed partition, including all super partitions (`system`, `vendor`, `product`, `tr_*`) | Slower (~15–30s) |
+| `critical` *(default)* | Full SHA-256 on all firmware & boot/vbmeta partitions (`_a` and `_b`), plus block-device mapping & size check (`blockdev --getsize64`) on all logical partitions | Fast (~1–2s) |
+| `all` | Full SHA-256 on **every** flashed partition, including all logical partitions (`system`, `vendor`, `product`, `tr_*`) | Slower (~15–30s) |
 | `none` | Skips post-flash verification | Instant |
 
 Example:
@@ -153,7 +153,7 @@ In `--full-super` mode, recovery flashing stays completely unattended (no extra 
 
 #### Bundled ARM64 recovery tools
 
-When a ZIP includes super partitions, `mkota` automatically bundles the prebuilt static ARM64 binaries from `bin/`:
+When a ZIP includes logical partitions, `mkota` automatically bundles the prebuilt static ARM64 binaries from `bin/`:
 - `bin/zstd-arm64` → `META-INF/zstd`
 - `bin/lptools-arm64` → `META-INF/bin/lptools`
 - `bin/lpdump-arm64` → `META-INF/bin/lpdump`
@@ -193,13 +193,13 @@ Inside the ZIP:
 ├── META-INF/
 │   ├── com/google/android/update-binary
 │   ├── zstd
-│   └── bin/                (included when super partitions are packaged)
+│   └── bin/                (included when logical partitions are packaged)
 │       ├── lpdump
 │       └── lptools
 ├── firmware/
 │   └── <firmware>.img
 ├── <boot/system>.img
-└── <super_partition>.img.zst
+└── <logical_partition>.img.zst
 ```
 
 ### 6. Flash on your device
@@ -219,15 +219,15 @@ flowchart TD
     subgraph Preflight ["1. Read-Only Pre-Flight Checks (0 writes to device)"]
         Tools --> CheckAB{"All _a and _b block devices exist?"}
         CheckAB -- "No" --> AbortPF(["Abort (0 writes)"])
-        CheckAB -- "Yes" --> HasSuper{"ZIP has super partitions?"}
-        HasSuper -- "Yes" --> CheckLP{"lptools free + raw/LP super size + free space OK?"}
+        CheckAB -- "Yes" --> HasLogical{"ZIP has logical partitions?"}
+        HasLogical -- "Yes" --> CheckLP{"lptools free + raw/LP super size + free space OK?"}
         CheckLP -- "No (corrupt, shrunk and unfit, or insufficient space)" --> AbortPF
         CheckLP -- "Yes (warn if shrunk but fits; flag unlimited-group if tight)" --> AllocStart
     end
 
-    HasSuper -- "No (firmware/boot only)" --> FlashFW
+    HasLogical -- "No (firmware/boot only)" --> FlashFW
 
-    subgraph SuperAlloc ["2. Super Allocation (before firmware/boot)"]
+    subgraph SuperAlloc ["2. Logical Partition Allocation (before firmware/boot)"]
         AllocStart["unmount_partitions + lptools clear-cow"] --> GroupUnlock["Optional lptools unlimited-group"]
         GroupUnlock --> FullWipe{"--full-super?"}
         FullWipe -- "Yes" --> WipeAll["Remove all existing logical partitions"]
@@ -240,8 +240,8 @@ flowchart TD
 
     subgraph FlashVerify ["3. Flashing & Post-Flash Verification"]
         FlashFW["Flash firmware/*.img to _a and _b"] --> FlashSys["Flash boot/system/*.img to _a and _b"]
-        FlashSys --> FlashSuper["Stream *.img.zst to /dev/block/mapper/*$SLOT + remap"]
-        FlashSuper --> Verify["Post-flash verification (--verify: critical / all / none)"]
+        FlashSys --> FlashLogical["Stream *.img.zst to /dev/block/mapper/*$SLOT + remap"]
+        FlashLogical --> Verify["Post-flash verification (--verify: critical / all / none)"]
         Verify --> Cleanup["sync + EXIT trap cleanup (/tmp/META-INF/*)"]
     end
 
@@ -249,12 +249,12 @@ flowchart TD
 ```
 
 1. **Device & slot verification**: Checks `CODENAME` (pausing for Volume `+`/`-` only on mismatch) and validates active slot `_a` or `_b`.
-2. **Tool extraction (`/tmp` only)**: When super partitions are included, extracts the bundled static ARM64 `META-INF/zstd` and `META-INF/bin/*` (`lptools`, `lpdump`) into `/tmp/META-INF/` and prepends `/tmp/META-INF/bin` to `PATH`.
+2. **Tool extraction (`/tmp` only)**: When logical partitions are included, extracts the bundled static ARM64 `META-INF/zstd` and `META-INF/bin/*` (`lptools`, `lpdump`) into `/tmp/META-INF/` and prepends `/tmp/META-INF/bin` to `PATH`.
 3. **Read-only pre-flight checks** *(before any device write)*:
    - Verifies all target A/B physical block devices (`_a` and `_b`) exist.
-   - When super partitions are included, validates LP metadata (`lptools free`), compares dynamic LP `super` size vs raw `/dev/block/by-name/super` and package size (warns if shrunk but fits, aborts before any writes if unfit), checks free space (accounting for `--full-super` clean wipe vs partial preservation), and flags `lptools unlimited-group` if the active group cap is tight.
-4. **Super allocation** *(when super partitions are included — before flashing firmware/boot)*: Unmounts logical partitions, runs `lptools clear-cow` (plus optional `lptools unlimited-group`), clears all existing logical partitions (`--full-super`) or only target partitions (default), creates full-size partitions on `$SLOT`, and creates 0-byte placeholders on `$OTHER_SLOT`.
-5. **Firmware, boot & super flashing**: Flashes `firmware/*.img` and boot/system images to both `_a` and `_b`, streams zstd-compressed super partitions to `/dev/block/mapper/<partition>$SLOT`, and remaps `$SLOT`.
+   - When logical partitions are included, validates LP metadata (`lptools free`), compares dynamic LP `super` size vs raw `/dev/block/by-name/super` and package size (warns if shrunk but fits, aborts before any writes if unfit), checks free space (accounting for `--full-super` clean wipe vs partial preservation), and flags `lptools unlimited-group` if the active group cap is tight.
+4. **Logical partition allocation** *(when logical partitions are included — before flashing firmware/boot)*: Unmounts logical partitions, runs `lptools clear-cow` (plus optional `lptools unlimited-group`), clears all existing logical partitions (`--full-super`) or only target partitions (default), creates full-size partitions on `$SLOT`, and creates 0-byte placeholders on `$OTHER_SLOT`.
+5. **Firmware, boot & logical partition flashing**: Flashes `firmware/*.img` and boot/system images to both `_a` and `_b`, streams zstd-compressed logical partitions to `/dev/block/mapper/<partition>$SLOT`, and remaps `$SLOT`.
 6. **Post-flash verification & cleanup**: Verifies flashed partitions according to `--verify`, runs `sync`, and removes `/tmp/META-INF/zstd` and `/tmp/META-INF/bin` via an `EXIT` trap.
 
 ---
@@ -263,9 +263,9 @@ flowchart TD
 
 `mkota` recognizes the following `.img` filenames inside `work_dir` (any other `.img` files are ignored):
 
-- **Super partitions (zstd-compressed, flashed to active `$SLOT`):**
+- **Logical partitions (zstd-compressed, flashed to active `$SLOT` inside `super`):**
   `system`, `vendor`, `product`, `system_dlkm`, `system_ext`, `vendor_dlkm`, `odm_dlkm`, `odm`
-- **Transsion / vendor-extension super partitions (zstd-compressed, flashed to active `$SLOT`):**
+- **Transsion / vendor-extension logical partitions (zstd-compressed, flashed to active `$SLOT` inside `super`):**
   `tr_carrier`, `tr_company`, `tr_mi`, `tr_overlayfs`, `tr_preload`, `tr_product`, `tr_region`, `tr_theme`, `tr_manifest`, `tr_misc`
 - **System / boot partitions (uncompressed, flashed to both `_a` and `_b`):**
   `boot`, `dtbo`, `init_boot`, `vendor_boot`, `vbmeta`, `vbmeta_system`, `vbmeta_vendor`
@@ -283,4 +283,4 @@ flowchart TD
 | Out of space during build when using `/tmp` | `/tmp` is often a RAM-backed `tmpfs`. Pass a disk directory for `tmp_dir` instead (e.g., `mkota ~/rom-work ~/mkota-tmp`). |
 | `Target A/B block devices for <name> not found` in recovery | One of the firmware/system images in `work_dir` does not have both `_a` and `_b` block devices on your target device. Remove that `.img` from `work_dir` and rebuild. |
 | `Error: Exit status ... There may be an issue with your super partition` in recovery | Caught during pre-flight before any writes: your `super` partition either has corrupted LP metadata, was previously flashed with a smaller `super.img` that cannot fit this package, or lacks enough space due to extra/custom logical partitions from another ROM. Flash stock `super.img` first and retry (or rebuild a full ROM ZIP with `--full-super`). |
-| Device bootloops after flashing super partitions | Verify that your input `.img` files were **raw** images, not Android sparse images. Run `file system.img` on the host—if it says `Android sparse image`, convert it with `simg2img` before running `mkota`. |
+| Device bootloops after flashing logical partitions | Verify that your input `.img` files were **raw** images, not Android sparse images. Run `file system.img` on the host—if it says `Android sparse image`, convert it with `simg2img` before running `mkota`. |

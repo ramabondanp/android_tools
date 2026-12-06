@@ -109,7 +109,7 @@ zstd -d system.img.zst
 
 ### Build a flashable A/B ROM ZIP with `mkota`
 
-`mkota` compresses logical super partitions with `zstd`, bundles `zstd-arm64`, `lptools-arm64`, and `lpdump-arm64` for on-device flashing, generates the recovery `update-binary` script, and writes the final archive to `<work_dir>/<FIRMWARE>-recovery-ab.zip`.
+`mkota` compresses logical partitions with `zstd`, bundles `zstd-arm64`, `lptools-arm64`, and `lpdump-arm64` for on-device flashing, generates the recovery `update-binary` script, and writes the final archive to `<work_dir>/<FIRMWARE>-recovery-ab.zip`.
 
 For a complete step-by-step walkthrough (preparing images, supported partitions, recovery flashing flow, and troubleshooting), see the [**`mkota` User Guide**](docs/MKOTA.md).
 
