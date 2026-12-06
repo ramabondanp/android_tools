@@ -87,6 +87,8 @@ Only the `.img` files present in `work_dir` are packaged and flashed. You can bu
 | `FIRMWARE` | Build/version label shown in recovery and used as the output ZIP filename (`<FIRMWARE>-recovery-ab.zip`, must not contain `/`) | `"X6871-15.1.2.145SP02(OP001PF001AZ)"` |
 | `CODENAME` | Device codename verified against `ro.product.device` / `ro.build.product` / `ro.product.name` before flashing | `"X6871"` |
 | `VERIFY` *(optional)* | Post-flash verification mode: `critical` (default), `all`, or `none` | `"critical"` |
+| `FULL_SUPER` *(optional)* | Set to `1` (or pass `--full-super`) for full ROM packages: auto-removes extra/custom logical partitions when space is tight and auto-recreates `super` via `lpmake` if shrunk/corrupt (zero prompts for end-users) | `1` |
+| `SUPER_GROUP` *(optional)* | Fallback dynamic partition group name when `--full-super` recreates unreadable/corrupt `super` metadata (default: `main`) | `"transsion_dynamic_partitions"` |
 
 You can provide these in any of three ways (precedence from highest to lowest: **CLI flags > `MKOTA_*` environment variables > config file**):
 
@@ -140,6 +142,18 @@ Example:
 mkota --verify=all ~/rom-work /tmp/mkota
 ```
 
+#### Full-super mode (`--full-super`)
+
+By default, `mkota` never deletes logical partitions outside the ZIP (safe for partial updates like `system`-only packages). When building a **full ROM** package that replaces all dynamic partitions, pass `--full-super` (or set `FULL_SUPER=1` in `mkota.conf` / `MKOTA_FULL_SUPER=1`):
+
+```bash
+mkota --full-super --super-group transsion_dynamic_partitions ~/rom-work /tmp/mkota
+```
+
+In `--full-super` mode, recovery flashing stays completely unattended (no extra volume-key prompts):
+- Automatically removes leftover/custom logical partitions from previous ROMs if space is tight.
+- Automatically recreates `super` LP metadata at full raw `super` capacity using `lpmake` (either from recovery `$PATH` or automatically bundled from `bin/lpmake-arm64` if present) when `super` is corrupted or was previously flashed with a smaller `super.img` that cannot fit the ROM. If `lpmake` is unavailable, it still aborts cleanly before any writes.
+
 ### 4. Preview the generated `update-binary` (optional)
 
 Before spending time compressing gigabytes of images, you can inspect the exact installer script `mkota` will generate:
@@ -191,8 +205,9 @@ Inside the ZIP:
 2. **Slot detection**: Detects the active A/B boot slot (`_a` or `_b`) and validates it before touching any partition.
 3. **Read-only pre-flight checks** *(before any write operation)*:
    - Verifies all target A/B physical block devices (`_a` and `_b`) exist.
-   - When super partitions are included, checks `lptools` / LP metadata health (`lptools free`), compares dynamic LP `super` capacity against raw `/dev/block/by-name/super` and the package's required size (warning if a smaller `super.img` still fits, aborting before any write if it cannot fit), detects tight dynamic partition group limits, and detects extra/custom logical partitions consuming space (prompting via **Volume `+`/`-`** to remove them if freeing them makes the package fit).
-4. **Super preparation & allocation** *(when super partitions are included — before flashing firmware/boot)*: Extracts `META-INF/zstd` to `/tmp`, unmounts logical partitions, clears Virtual A/B COW snapshots (`lptools clear-cow`), unlocks the dynamic group limit (`lptools unlimited-group`) or removes user-approved extra logical partitions when needed, clears old target logical partitions on both slots, creates full-size partitions on `$SLOT`, and creates zero-size placeholder partitions on `$OTHER_SLOT`.
+   - When super partitions are included, checks `lptools` / LP metadata health (`lptools free`), compares dynamic LP `super` capacity against raw `/dev/block/by-name/super` and the package's required size (warning if a smaller `super.img` still fits), detects tight dynamic partition group limits, and checks free space against extra/custom logical partitions.
+   - In default mode, any unrecoverable space or metadata error aborts immediately before any writes (no confusing prompts). In `--full-super` mode, it automatically schedules removal of extra/custom logical partitions or `lpmake` super recreation (when `lpmake` is available).
+4. **Super preparation & allocation** *(when super partitions are included — before flashing firmware/boot)*: Extracts `META-INF/zstd` to `/tmp`, unmounts logical partitions, and either recreates `super` LP metadata (`--full-super` when needed) or runs `lptools clear-cow`, optional `lptools unlimited-group`, and automatic removal of extra logical partitions (`--full-super`), then clears old target logical partitions on both slots, creates full-size partitions on `$SLOT`, and creates zero-size placeholder partitions on `$OTHER_SLOT`.
 5. **Firmware flashing**: Flashes any included `firmware/*.img` files to **both** `_a` and `_b` slots.
 6. **System & super flashing**: Flashes boot/system images (`boot`, `dtbo`, `vbmeta`, etc.) to both slots, streams zstd-compressed super partitions to `/dev/block/mapper/<partition>$SLOT`, and remaps the target slot for clean mounting.
 7. **Post-flash verification** *(when `--verify` is `critical` or `all`)*: Flushes caches (`sync`, `drop_caches`, `blockdev --flushbufs`) and verifies flashed partitions against the exact byte size and SHA-256 hashes computed at build time.
@@ -223,6 +238,5 @@ Inside the ZIP:
 | `No flashable partition images found` | Ensure `.img` files are directly inside `work_dir` (not inside a subdirectory) and match the supported partition names above. |
 | Out of space during build when using `/tmp` | `/tmp` is often a RAM-backed `tmpfs`. Pass a disk directory for `tmp_dir` instead (e.g., `mkota ~/rom-work ~/mkota-tmp`). |
 | `Target A/B block devices for <name> not found` in recovery | One of the firmware/system images in `work_dir` does not have both `_a` and `_b` block devices on your target device. Remove that `.img` from `work_dir` and rebuild. |
-| `Error: Exit status ... There may be an issue with your super partition` in recovery | Caught during pre-flight before any writes: your `super` partition either has corrupted LP metadata, was previously flashed with a smaller `super.img` that cannot fit this package, or lacks enough space even after clearing target partitions. Flash stock `super.img` first, then retry. |
-| `Insufficient free space in super without removing extra/custom logical partitions` in recovery | Your `super` partition has enough total capacity, but leftover/custom logical partitions from another ROM occupy space needed by this package. Review the listed partitions and press **Volume `+`** to remove them and continue, or **Volume `-`** to abort without modifying the device. |
+| `Error: Exit status ... There may be an issue with your super partition` in recovery | Caught during pre-flight before any writes: your `super` partition either has corrupted LP metadata, was previously flashed with a smaller `super.img` that cannot fit this package, or lacks enough space due to extra/custom logical partitions from another ROM. Flash stock `super.img` first and retry (or rebuild a full ROM ZIP with `--full-super`). |
 | Device bootloops after flashing super partitions | Verify that your input `.img` files were **raw** images, not Android sparse images. Run `file system.img` on the host—if it says `Android sparse image`, convert it with `simg2img` before running `mkota`. |
