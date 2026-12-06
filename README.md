@@ -29,6 +29,9 @@ All native binaries are statically linked and have no external shared-library de
 | `brotli` | `x86_64` | `1.2.0` | Compresses and decompresses Brotli-encoded OTA blobs (`.br`). |
 | `zstd` | `x86_64` | `1.5.8` | Compresses and decompresses Zstandard archives (`.zst`) on the host. |
 | `zstd-arm64` | `ARM64` | `1.5.8` | Prebuilt ARM64 `zstd` binary bundled by `mkota` for on-device decompression in recovery. |
+| `lptools-arm64` | `ARM64` | `phhusson/vendor_lptools` (`LPTOOLS_STATIC`) | Static ARM64 `lptools` binary bundled by `mkota` (`META-INF/bin/lptools`) for managing dynamic `super` partitions in recovery. |
+| `lpdump-arm64` | `ARM64` | AOSP `android-14.0.0_r75` | Static ARM64 `lpdump` binary bundled by `mkota` (`META-INF/bin/lpdump`) for inspecting `super` LP metadata in recovery. |
+| `lpmake-arm64` | `ARM64` | AOSP `android-14.0.0_r75` | Static ARM64 `lpmake` binary for building dynamic `super` partition images on ARM64 Android/recovery. |
 | `mkota` | Script | Bash | Packages extracted partition and firmware images into a recovery-flashable A/B ROM ZIP. |
 
 ---
@@ -106,7 +109,7 @@ zstd -d system.img.zst
 
 ### Build a flashable A/B ROM ZIP with `mkota`
 
-`mkota` compresses logical super partitions with `zstd`, bundles `zstd-arm64` for on-device flashing, generates the recovery `update-binary` script, and writes the final archive to `<work_dir>/<FIRMWARE>-recovery-ab.zip`.
+`mkota` compresses logical super partitions with `zstd`, bundles `zstd-arm64`, `lptools-arm64`, and `lpdump-arm64` for on-device flashing, generates the recovery `update-binary` script, and writes the final archive to `<work_dir>/<FIRMWARE>-recovery-ab.zip`.
 
 For a complete step-by-step walkthrough (preparing images, supported partitions, recovery flashing flow, and troubleshooting), see the [**`mkota` User Guide**](docs/MKOTA.md).
 
@@ -137,6 +140,7 @@ mkota /path/to/images /tmp/mkota
 Additional `mkota` options:
 
 - Control post-flash verification with `--verify critical|all|none` (default: `critical`, or via `MKOTA_VERIFY`).
+- Pass `--full-super` (or `MKOTA_FULL_SUPER=1` / `FULL_SUPER=1`) for full ROM ZIPs to automatically wipe all existing/custom logical partitions in `super` before creating the new layout.
 - Point to a custom config file with `--config /path/to/mkota.conf` (or `MKOTA_CONFIG`).
 - Preview the generated recovery installer without building a ZIP (using your config file, env vars, or CLI flags):
   ```bash
