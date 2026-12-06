@@ -44,12 +44,17 @@ STAGE_DIR=""
 # Banners
 # ---------------------------------------------------------------------------
 print_start_banner() {
-    print_box_banner "$STDOUT_BLUE" \
-        "Flashable ROM Creation Process Started" \
-        "Device  : ${DEVICE}" \
-        "Firmware: ${FIRMWARE}" \
-        "Verify  : ${VERIFY}" \
-        "AutoScript by ramabondanp"
+    local -a lines=(
+        "Flashable ROM Creation Process Started"
+        "Device  : ${DEVICE}"
+        "Firmware: ${FIRMWARE}"
+        "Verify  : ${VERIFY}"
+    )
+    if (( FULL_SUPER )); then
+        lines+=("Super   : full (group: ${SUPER_GROUP})")
+    fi
+    lines+=("AutoScript by ramabondanp")
+    print_box_banner "$STDOUT_BLUE" "${lines[@]}"
 }
 
 print_completion_banner() {
@@ -102,6 +107,18 @@ stage_zstd_binary() {
     # Use regular cp instead of hardlinking so chmod cannot fail or mutate the source.
     cp -- "$zstd_source" "$zstd_dest" || die "Failed to copy zstd binary"
     chmod 0755 "$zstd_dest"           || die "Failed to set permissions on zstd binary"
+}
+
+stage_lpmake_binary() {
+    local stage_dir="$1"
+    (( FULL_SUPER && ${#FOUND_SUPER_PARTITIONS[@]} > 0 )) || return 0
+
+    local lpmake_source="${SCRIPT_DIR}/lpmake-arm64"
+    [[ -f "$lpmake_source" ]] || return 0
+
+    local lpmake_dest="${stage_dir}/META-INF/lpmake"
+    cp -- "$lpmake_source" "$lpmake_dest" || die "Failed to copy lpmake binary"
+    chmod 0755 "$lpmake_dest"             || die "Failed to set permissions on lpmake binary"
 }
 
 start_super_compression() {
@@ -216,6 +233,7 @@ build_rom() {
     collect_verification_hashes "$WORK_DIR"
     stage_update_binary "$STAGE_DIR"
     stage_zstd_binary "$STAGE_DIR"
+    stage_lpmake_binary "$STAGE_DIR"
     stage_image_group "firmware images" "$WORK_DIR" "${STAGE_DIR}/firmware" "${FIRMWARES[@]}"
     stage_image_group "system images" "$WORK_DIR" "$STAGE_DIR" "${SYSTEMS[@]}"
     wait_for_background_jobs
