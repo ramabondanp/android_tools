@@ -132,14 +132,61 @@ _emit_installation_preamble() {
 # ---------------------------------------------------------------------------
 print_banner
 check_device
-extract_zstd
-unmount_partitions
 detect_boot_slot
-
-# Remap
-lptools clear-cow
-check_exit
 EOF
+}
+
+_emit_preflight_checks() {
+    local -a ab_targets=("${FOUND_FIRMWARES[@]}" "${FOUND_SYSTEMS[@]}")
+    local has_super=$(( ${#FOUND_SUPER_PARTITIONS[@]} > 0 ))
+
+    if (( ${#ab_targets[@]} > 0 || has_super )); then
+        printf '\n# Pre-flight checks (read-only — before any write operation)\n'
+    fi
+
+    if (( ${#ab_targets[@]} > 0 )); then
+        _emit_multiline_call 'check_block_devices_ab' "${ab_targets[@]}"
+    fi
+
+    if (( has_super )); then
+        local required_super_bytes=0
+        local partition aligned_size
+        for partition in "${FOUND_SUPER_PARTITIONS[@]}"; do
+            aligned_size=$(( (IMG_SIZE["$partition"] + 4095) / 4096 * 4096 ))
+            required_super_bytes=$(( required_super_bytes + aligned_size ))
+        done
+
+        _emit_multiline_call \
+            "check_super_partition \"\$SLOT\" \"\$OTHER_SLOT\" \"${required_super_bytes}\"" \
+            "${FOUND_SUPER_PARTITIONS[@]}"
+    fi
+}
+
+_emit_runtime_setup() {
+    (( ${#FOUND_SUPER_PARTITIONS[@]} > 0 )) || return 0
+
+    printf '\n# Environment setup\n'
+    printf 'extract_zstd\n'
+    printf 'unmount_partitions\n'
+}
+
+_emit_super_allocation() {
+    (( ${#FOUND_SUPER_PARTITIONS[@]} > 0 )) || return 0
+
+    local -a super_specs=()
+    local partition
+    for partition in "${FOUND_SUPER_PARTITIONS[@]}"; do
+        super_specs+=("${partition}:${IMG_SIZE[$partition]}")
+    done
+
+    printf '\n# Prepare dynamic super partition (before flashing firmware/boot)\n'
+    printf 'prepare_super_partitions\n'
+
+    printf '\n# Clear existing logical partitions\n'
+    _emit_multiline_call 'clear_logical_partitions' "${FOUND_SUPER_PARTITIONS[@]}"
+
+    printf '\n# Create new logical partitions\n'
+    _emit_multiline_call 'create_logical_partitions "$SLOT" "$OTHER_SLOT"' "${super_specs[@]}"
 }
 
 _emit_firmware_flashing() {
@@ -158,20 +205,6 @@ _emit_system_and_super_flashing() {
     local has_super=$(( ${#FOUND_SUPER_PARTITIONS[@]} > 0 ))
     local has_systems=$(( ${#FOUND_SYSTEMS[@]} > 0 ))
     (( has_super || has_systems )) || return 0
-
-    if (( has_super )); then
-        local -a super_specs=()
-        local partition
-        for partition in "${FOUND_SUPER_PARTITIONS[@]}"; do
-            super_specs+=("${partition}:${IMG_SIZE[$partition]}")
-        done
-
-        printf '\n# Clear existing logical partitions\n'
-        _emit_multiline_call 'clear_logical_partitions' "${FOUND_SUPER_PARTITIONS[@]}"
-
-        printf '\n# Create new logical partitions\n'
-        _emit_multiline_call 'create_logical_partitions "$SLOT" "$OTHER_SLOT"' "${super_specs[@]}"
-    fi
 
     printf '\nui_print " "\n'
     printf 'ui_print "Patching system..."\n'
@@ -225,6 +258,9 @@ EOF
 emit_update_binary() {
     _emit_header
     _emit_installation_preamble
+    _emit_preflight_checks
+    _emit_runtime_setup
+    _emit_super_allocation
     _emit_firmware_flashing
     _emit_system_and_super_flashing
     _emit_post_flash_verification
