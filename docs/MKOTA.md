@@ -16,6 +16,7 @@ It automatically:
 - `bash`
 - `zip`
 - `stat` and `mktemp` (standard coreutils)
+- `sha256sum` or `shasum` (required unless `--verify=none`)
 - `zstd` (automatically uses `zstd` from `PATH`, or falls back to the bundled `bin/zstd`)
 
 ### Target Device
@@ -55,7 +56,7 @@ simg2img super.img super.raw.img
 lpunpack super.raw.img ~/rom-work
 ```
 
-> **Important:** All dynamic partition images (`system.img`, `vendor.img`, `product.img`, etc.) must be **raw** images, not sparse images. `mkota` records each image's uncompressed byte size in `update-binary` for `lptools create`.
+> **Important:** All partition images must be **raw** images, not Android sparse images. `mkota` automatically rejects sparse images at build time (convert them with `simg2img` first) and records each image's uncompressed byte size in `update-binary` for `lptools create` and verification.
 
 Verify your `work_dir` contains `.img` files directly at the top level (no nested subfolders):
 
@@ -153,12 +154,12 @@ In `--full-super` mode, recovery flashing stays completely unattended (no extra 
 
 #### Bundled ARM64 recovery tools
 
-When a ZIP includes logical partitions, `mkota` automatically bundles the prebuilt static ARM64 binaries from `bin/`:
-- `bin/zstd-arm64` → `META-INF/zstd`
-- `bin/lptools-arm64` → `META-INF/bin/lptools`
-- `bin/lpdump-arm64` → `META-INF/bin/lpdump`
+`mkota` automatically bundles prebuilt static ARM64 binaries from `bin/`:
+- `bin/zstd-arm64` → `META-INF/zstd` *(always included)*
+- `bin/lptools-arm64` → `META-INF/bin/lptools` *(included when logical partitions are packaged)*
+- `bin/lpdump-arm64` → `META-INF/bin/lpdump` *(included when logical partitions are packaged)*
 
-During installation, `update-binary` extracts them to `/tmp/META-INF/` and prepends `/tmp/META-INF/bin` to `PATH`, so flashing does not depend on recovery-specific `lptools`/`lpdump` builds. All temporary binaries are removed on exit via an `EXIT` trap.
+When a ZIP includes logical partitions, `update-binary` extracts them to `/tmp/META-INF/` and prepends `/tmp/META-INF/bin` to `PATH`, so flashing does not depend on recovery-specific `lptools`/`lpdump` builds. All temporary binaries are removed on exit via an `EXIT` trap.
 
 ### 4. Preview the generated `update-binary` (optional)
 
@@ -214,7 +215,7 @@ Inside the ZIP:
 flowchart TD
     Start(["Start recovery ZIP install"]) --> Banner["print_banner -> check_device -> detect_boot_slot"]
     Banner -- "Mismatch (Vol-) or unknown slot" --> Abort0(["Abort (0 writes)"])
-    Banner -- "OK" --> Tools["Extract bundled META-INF/zstd and META-INF/bin/* to /tmp"]
+    Banner -- "OK" --> Tools["Extract bundled META-INF/zstd and META-INF/bin/* to /tmp (if logical partitions)"]
 
     subgraph Preflight ["1. Read-Only Pre-Flight Checks (0 writes to device)"]
         Tools --> CheckAB{"All _a and _b block devices exist?"}
@@ -283,4 +284,4 @@ flowchart TD
 | Out of space during build when using `/tmp` | `/tmp` is often a RAM-backed `tmpfs`. Pass a disk directory for `tmp_dir` instead (e.g., `mkota ~/rom-work ~/mkota-tmp`). |
 | `Target A/B block devices for <name> not found` in recovery | One of the firmware/system images in `work_dir` does not have both `_a` and `_b` block devices on your target device. Remove that `.img` from `work_dir` and rebuild. |
 | `Error: Exit status ... There may be an issue with your super partition` in recovery | Caught during pre-flight before any writes: your `super` partition either has corrupted LP metadata, was previously flashed with a smaller `super.img` that cannot fit this package, or lacks enough space due to extra/custom logical partitions from another ROM. Flash stock `super.img` first and retry (or rebuild a full ROM ZIP with `--full-super`). |
-| Device bootloops after flashing logical partitions | Verify that your input `.img` files were **raw** images, not Android sparse images. Run `file system.img` on the host—if it says `Android sparse image`, convert it with `simg2img` before running `mkota`. |
+| `Android sparse image detected: ...` during build | Input `.img` files must be **raw** images, not Android sparse images. Convert the sparse image with `simg2img <src>.img <raw>.img` and retry `mkota`. |
