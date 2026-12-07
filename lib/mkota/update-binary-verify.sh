@@ -83,3 +83,19 @@ verify_super_sanity() {
     fi
     ui_print "- Verified $partition_name (mapped, size OK)"
 }
+
+verify_sha256_task() {
+    spec="$1"
+    kind="${spec%%:*}"
+    rest="${spec#*:}"
+    vname="${rest%%:*}"
+    rest="${rest#*:}"
+    vsize="${rest%%:*}"
+    vsha="${rest#*:}"
+
+    case "$kind" in
+        ab)      verify_partition_both_slots "$vname" "$vsize" "$vsha" ;;
+        logical) verify_partition_sha256 "/dev/block/mapper/${vname}${SLOT}" "$vsize" "$vsha" ;;
+        *)       ui_print "Error: Unknown verification task kind: $kind"; exit 1 ;;
+    esac
+}

@@ -15,6 +15,7 @@ FIRMWARE=""
 CODENAME=""
 VERIFY=""
 FULL_SUPER=""
+JOBS=""
 PRINT_UPDATE_BINARY=0
 
 declare -A CLI_OVERRIDE=()
@@ -32,6 +33,8 @@ Options:
   --verify <mode>    Post-flash verification mode: critical (default), all, or none.
   --full-super       Full ROM mode: wipe all existing logical partitions in super
                      (including leftover/custom partitions) before flashing.
+  --jobs <N|auto>    Concurrent on-device flash/verify workers: auto (default,
+                     uses half of device CPUs, capped at 4) or a positive integer.
   --print-update-binary [work_dir] [tmp_dir]
                      Print the generated update-binary script to stdout.
   -h, --help         Show this message.
@@ -42,6 +45,7 @@ Environment overrides:
   MKOTA_CODENAME     Override device codename.
   MKOTA_VERIFY       Override verification mode (critical, all, none).
   MKOTA_FULL_SUPER   Set to 1 to enable --full-super mode (default: 0).
+  MKOTA_JOBS         Override on-device parallel worker count (auto or >= 1).
   MKOTA_CONFIG       Default configuration file path.
 EOF
 }
@@ -61,7 +65,7 @@ parse_options() {
         fi
 
         case "$opt" in
-            --config|--device|--firmware|--codename|--verify)
+            --config|--device|--firmware|--codename|--verify|--jobs)
                 if (( ! has_inline_val )); then
                     [[ $# -ge 2 ]] || die "${opt} requires a non-empty value"
                     val="$2"
@@ -77,6 +81,7 @@ parse_options() {
                     --firmware) CLI_OVERRIDE[firmware]="$val" ;;
                     --codename) CLI_OVERRIDE[codename]="$val" ;;
                     --verify)   CLI_OVERRIDE[verify]="$val" ;;
+                    --jobs)     CLI_OVERRIDE[jobs]="$val" ;;
                 esac
                 ;;
             --full-super)
@@ -115,6 +120,7 @@ load_configuration_file() {
     CODENAME=""
     VERIFY=""
     FULL_SUPER=""
+    JOBS=""
     ACTIVE_CONFIG_FILE=""
 
     if [[ -n "$CONFIG_FILE" ]] || (( CONFIG_FILE_EXPLICIT )); then
@@ -153,6 +159,7 @@ resolve_configuration() {
         [codename]="${MKOTA_CODENAME:-}"
         [verify]="${MKOTA_VERIFY:-}"
         [full_super]="${MKOTA_FULL_SUPER:-}"
+        [jobs]="${MKOTA_JOBS:-}"
     )
 
     load_configuration_file
@@ -163,6 +170,7 @@ resolve_configuration() {
     CODENAME="${CLI_OVERRIDE[codename]:-${env_override[codename]:-${CODENAME}}}"
     VERIFY="${CLI_OVERRIDE[verify]:-${env_override[verify]:-${VERIFY:-critical}}}"
     FULL_SUPER="${CLI_OVERRIDE[full_super]:-${env_override[full_super]:-${FULL_SUPER:-0}}}"
+    JOBS="${CLI_OVERRIDE[jobs]:-${env_override[jobs]:-${JOBS:-auto}}}"
 
     case "$VERIFY" in
         critical|all|none) ;;
@@ -173,6 +181,10 @@ resolve_configuration() {
         0|1) ;;
         *) die "Invalid FULL_SUPER value '$FULL_SUPER'. Expected 0 or 1." ;;
     esac
+
+    if [[ "$JOBS" != "auto" ]] && [[ ! "$JOBS" =~ ^[1-9][0-9]*$ ]]; then
+        die "Invalid JOBS value '$JOBS'. Expected 'auto' or a positive integer."
+    fi
 
     if [[ -n "$ACTIVE_CONFIG_FILE" ]] && (( ! PRINT_UPDATE_BINARY )); then
         log "INFO" "Loaded configuration from $ACTIVE_CONFIG_FILE"

@@ -79,6 +79,14 @@ _emit_multiline_call() {
     printf '\n'
 }
 
+# Emit partition names ordered largest-first (LPT scheduling for parallel work).
+_sort_by_size_desc() {
+    local name
+    for name in "$@"; do
+        printf '%s\t%s\n' "${IMG_SIZE[$name]:-0}" "$name"
+    done | LC_ALL=C sort -rn -k1,1 | cut -f2
+}
+
 _emit_template() {
     local template_path="$1"
     [[ -f "$template_path" ]] || die "Template file not found: $template_path"
@@ -114,6 +122,7 @@ ROM_FIRMWARE="${escaped_firmware}"
 ROM_CODENAME="${escaped_codename}"
 UNMOUNT_POINTS="${unmount_points}"
 FULL_SUPER="${FULL_SUPER}"
+FLASH_JOBS="${JOBS}"
 
 EOF
 
@@ -134,6 +143,7 @@ _emit_installation_preamble() {
 print_banner
 check_device
 detect_boot_slot
+resolve_flash_jobs
 EOF
 }
 
@@ -193,13 +203,17 @@ _emit_super_allocation() {
 _emit_firmware_flashing() {
     (( ${#FOUND_FIRMWARES[@]} > 0 )) || return 0
 
+    local -a sorted_firmwares=() fw_specs=()
     local firmware
+    mapfile -t sorted_firmwares < <(_sort_by_size_desc "${FOUND_FIRMWARES[@]}")
+    for firmware in "${sorted_firmwares[@]}"; do
+        fw_specs+=("firmware/${firmware}.img:${firmware}")
+    done
+
     printf '\n# Firmware\n'
     printf 'ui_print " "\n'
     printf 'ui_print "Patching firmware to both slots..."\n'
-    for firmware in "${FOUND_FIRMWARES[@]}"; do
-        printf 'flash_partition_both_slots "firmware/%s.img" "%s"\n' "$firmware" "$firmware"
-    done
+    _emit_multiline_call 'run_parallel_tasks flash_ab_task' "${fw_specs[@]}"
 }
 
 _emit_system_and_super_flashing() {
@@ -210,16 +224,20 @@ _emit_system_and_super_flashing() {
     printf '\nui_print " "\n'
     printf 'ui_print "Patching system..."\n'
 
-    local system
-    for system in "${FOUND_SYSTEMS[@]}"; do
-        printf 'flash_partition_both_slots "%s.img" "%s"\n' "$system" "$system"
-    done
+    if (( has_systems )); then
+        local -a sorted_systems=() sys_specs=()
+        local system
+        mapfile -t sorted_systems < <(_sort_by_size_desc "${FOUND_SYSTEMS[@]}")
+        for system in "${sorted_systems[@]}"; do
+            sys_specs+=("${system}.img:${system}")
+        done
+        _emit_multiline_call 'run_parallel_tasks flash_ab_task' "${sys_specs[@]}"
+    fi
 
     if (( has_super )); then
-        local partition
-        for partition in "${FOUND_SUPER_PARTITIONS[@]}"; do
-            printf 'flash_partition_zstd "%s.img.zst" "/dev/block/mapper/%s$SLOT"\n' "$partition" "$partition"
-        done
+        local -a sorted_super=()
+        mapfile -t sorted_super < <(_sort_by_size_desc "${FOUND_SUPER_PARTITIONS[@]}")
+        _emit_multiline_call 'run_parallel_tasks flash_zstd_task' "${sorted_super[@]}"
 
         printf '\n# Final target-slot remap to ensure clean mounting\n'
         _emit_multiline_call 'remap_logical_partitions "$SLOT"' "${FOUND_SUPER_PARTITIONS[@]}"
@@ -239,21 +257,34 @@ sync
 { echo 3 >/proc/sys/vm/drop_caches; } 2>/dev/null || true
 EOF
 
-    local name
+    local -a sha_entries=() sorted_sha_specs=()
+    local name size work_bytes
     for name in "${FOUND_FIRMWARES[@]}" "${FOUND_SYSTEMS[@]}"; do
-        printf 'verify_partition_both_slots "%s" "%s" "%s"\n' \
-            "$name" "${IMG_SIZE[$name]}" "${IMG_SHA256[$name]}"
+        size="${IMG_SIZE[$name]}"
+        work_bytes=$((size * 2))
+        sha_entries+=("${work_bytes}"$'\t'"ab:${name}:${size}:${IMG_SHA256[$name]}")
     done
 
-    for name in "${FOUND_SUPER_PARTITIONS[@]}"; do
-        if [[ "$VERIFY" == "all" ]]; then
-            printf 'verify_partition_sha256 "/dev/block/mapper/%s$SLOT" "%s" "%s"\n' \
-                "$name" "${IMG_SIZE[$name]}" "${IMG_SHA256[$name]}"
-        else
+    if [[ "$VERIFY" == "all" ]]; then
+        for name in "${FOUND_SUPER_PARTITIONS[@]}"; do
+            size="${IMG_SIZE[$name]}"
+            sha_entries+=("${size}"$'\t'"logical:${name}:${size}:${IMG_SHA256[$name]}")
+        done
+    fi
+
+    if (( ${#sha_entries[@]} > 0 )); then
+        mapfile -t sorted_sha_specs < <(
+            printf '%s\n' "${sha_entries[@]}" | LC_ALL=C sort -rn -k1,1 | cut -f2
+        )
+        _emit_multiline_call 'run_parallel_tasks verify_sha256_task' "${sorted_sha_specs[@]}"
+    fi
+
+    if [[ "$VERIFY" != "all" ]]; then
+        for name in "${FOUND_SUPER_PARTITIONS[@]}"; do
             printf 'verify_super_sanity "/dev/block/mapper/%s$SLOT" "%s"\n' \
                 "$name" "${IMG_SIZE[$name]}"
-        fi
-    done
+        done
+    fi
 }
 
 emit_update_binary() {

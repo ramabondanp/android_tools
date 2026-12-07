@@ -49,6 +49,7 @@ print_start_banner() {
         "Device  : ${DEVICE}"
         "Firmware: ${FIRMWARE}"
         "Verify  : ${VERIFY}"
+        "Jobs    : ${JOBS}"
     )
     if (( FULL_SUPER )); then
         lines+=("Super   : full")

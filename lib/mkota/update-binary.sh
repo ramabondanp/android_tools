@@ -4,10 +4,12 @@
 #
 # Expected globals defined by the generated header:
 #   OUTFD, ZIPFILE, ROM_DEVICE, ROM_FIRMWARE, ROM_CODENAME, UNMOUNT_POINTS,
-#   FULL_SUPER
+#   FULL_SUPER, FLASH_JOBS
 # ---------------------------------------------------------------------------
 
-trap 'rm -rf /tmp/META-INF/zstd /tmp/META-INF/bin' EXIT
+MKOTA_TMP="${TMPDIR:-/tmp}/mkota.$$"
+PARALLEL_BATCH_SEQ=0
+trap 'rm -rf /tmp/META-INF/zstd /tmp/META-INF/bin "$MKOTA_TMP"' EXIT
 
 ui_print() {
     printf 'ui_print %s\nui_print\n' "$1" >>"$OUTFD"
@@ -134,6 +136,90 @@ detect_boot_slot() {
     esac
 }
 
+resolve_flash_jobs() {
+    case "${FLASH_JOBS:-auto}" in
+        ''|auto)
+            cpus=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 2)
+            case "$cpus" in
+                ''|*[!0-9]*) cpus=2 ;;
+            esac
+            jobs=$((cpus / 2))
+            [ "$jobs" -lt 1 ] && jobs=1
+            [ "$jobs" -gt 4 ] && jobs=4
+            FLASH_JOBS="$jobs"
+            ;;
+        *[!0-9]*|0)
+            FLASH_JOBS=1
+            ;;
+    esac
+}
+
+# Run a list of task specs across up to FLASH_JOBS workers using atomic mkdir claims.
+run_parallel_tasks() {
+    task_fn="$1"
+    shift
+
+    total_tasks=$#
+    [ "$total_tasks" -eq 0 ] && return 0
+
+    mkdir -p "$MKOTA_TMP" || {
+        ui_print "Error: Failed to create temporary directory $MKOTA_TMP"
+        exit 1
+    }
+
+    max_workers="${FLASH_JOBS:-1}"
+    if [ "$max_workers" -le 1 ] || [ "$total_tasks" -le 1 ]; then
+        for task_arg in "$@"; do
+            "$task_fn" "$task_arg" || exit 1
+        done
+        return 0
+    fi
+
+    workers="$max_workers"
+    [ "$total_tasks" -lt "$workers" ] && workers="$total_tasks"
+
+    PARALLEL_BATCH_SEQ=$((PARALLEL_BATCH_SEQ + 1))
+    batch_dir="${MKOTA_TMP}/batch_${PARALLEL_BATCH_SEQ}"
+    rm -rf "$batch_dir"
+    mkdir -p "$batch_dir" || {
+        ui_print "Error: Failed to create worker directory $batch_dir"
+        exit 1
+    }
+
+    worker_pids=""
+    w=0
+    while [ "$w" -lt "$workers" ]; do
+        (
+            trap - EXIT
+            idx=0
+            for task_arg in "$@"; do
+                idx=$((idx + 1))
+                [ -f "${batch_dir}/failed" ] && exit 1
+                mkdir "${batch_dir}/t_${idx}" 2>/dev/null || continue
+                if ! ( "$task_fn" "$task_arg" ); then
+                    : > "${batch_dir}/failed"
+                    exit 1
+                fi
+            done
+            exit 0
+        ) &
+        worker_pids="${worker_pids} $!"
+        w=$((w + 1))
+    done
+
+    failed=0
+    for pid in $worker_pids; do
+        wait "$pid" || failed=1
+    done
+
+    [ -f "${batch_dir}/failed" ] && failed=1
+    rm -rf "$batch_dir"
+
+    if [ "$failed" -ne 0 ]; then
+        exit 1
+    fi
+}
+
 # ---------------------------------------------------------------------------
 # Pre-flight checks (read-only on device partitions — before any write)
 # ---------------------------------------------------------------------------
@@ -220,6 +306,8 @@ check_super_partition() {
 
     EXISTING_LP_PARTITIONS=""
     NEED_UNLIMITED_GROUP=0
+    LP_HAVE_FULL_LIST=0
+    SUPER_WIPED_ALL=0
 
     ui_print "Checking super partition..."
 
@@ -278,6 +366,7 @@ check_super_partition() {
                 BDEV)
                     lp_super_bytes="$2"
                     lp_first_sector="$3"
+                    LP_HAVE_FULL_LIST=1
                     ;;
                 GROUP)
                     case "$2" in
@@ -289,6 +378,7 @@ check_super_partition() {
                     ;;
                 PART)
                     have_lpdump=1
+                    LP_HAVE_FULL_LIST=1
                     part_records="${part_records}${part_records:+
 }${2} ${3}"
                     ;;
@@ -455,8 +545,33 @@ flash_partition_both_slots() {
         exit 1
     fi
 
+    if command -v tee >/dev/null 2>&1; then
+        ui_print "- Flashing partition ${base_name} to both slots"
+        mkdir -p "$MKOTA_TMP"
+        rc_file="${MKOTA_TMP}/unzip_ab_${base_name}.rc"
+        rm -f "$rc_file"
+        (
+            trap - EXIT
+            unzip -p "$ZIPFILE" "$img_file"
+            printf '%s\n' "$?" >"$rc_file"
+        ) | tee "$dest_a" >"$dest_b"
+        tee_rc=$?
+        unzip_rc=$(cat "$rc_file" 2>/dev/null || echo 1)
+        rm -f "$rc_file"
+        if [ "$unzip_rc" -ne 0 ] || [ "$tee_rc" -ne 0 ]; then
+            ui_print "Error: Failed to flash $img_file to $dest_a and $dest_b"
+            exit 1
+        fi
+        return 0
+    fi
+
     flash_partition "$img_file" "$dest_a" "- Flashing partition ${base_name} to both slots"
     flash_partition "$img_file" "$dest_b" ""
+}
+
+flash_ab_task() {
+    spec="$1"
+    flash_partition_both_slots "${spec%%:*}" "${spec#*:}"
 }
 
 flash_partition_zstd() {
@@ -470,10 +585,26 @@ flash_partition_zstd() {
     fi
 
     ui_print "- Flashing partition $partition_name"
-    unzip -p "$ZIPFILE" "$src" | /tmp/META-INF/zstd -c -d >"$dest" || {
+    mkdir -p "$MKOTA_TMP"
+    rc_file="${MKOTA_TMP}/unzip_zst_${partition_name}.rc"
+    rm -f "$rc_file"
+    (
+        trap - EXIT
+        unzip -p "$ZIPFILE" "$src"
+        printf '%s\n' "$?" >"$rc_file"
+    ) | /tmp/META-INF/zstd -c -d >"$dest"
+    zstd_rc=$?
+    unzip_rc=$(cat "$rc_file" 2>/dev/null || echo 1)
+    rm -f "$rc_file"
+    if [ "$unzip_rc" -ne 0 ] || [ "$zstd_rc" -ne 0 ]; then
         ui_print "Error: Failed to flash compressed $src to $dest"
         exit 1
-    }
+    fi
+}
+
+flash_zstd_task() {
+    partition="$1"
+    flash_partition_zstd "${partition}.img.zst" "/dev/block/mapper/${partition}${SLOT}"
 }
 
 # ---------------------------------------------------------------------------
@@ -509,10 +640,14 @@ prepare_super_partitions() {
             unmap_logical_partition "$existing_part"
             lptools remove "$existing_part" >/dev/null 2>&1 || true
         done
+        [ "${LP_HAVE_FULL_LIST:-0}" = "1" ] && SUPER_WIPED_ALL=1
+    elif [ "${FULL_SUPER:-0}" = "1" ] && [ "${LP_HAVE_FULL_LIST:-0}" = "1" ]; then
+        SUPER_WIPED_ALL=1
     fi
 }
 
 clear_logical_partitions() {
+    [ "${SUPER_WIPED_ALL:-0}" = "1" ] && return 0
     for partition in "$@"; do
         for slot in _a _b; do
             unmap_logical_partition "${partition}${slot}"

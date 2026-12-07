@@ -432,6 +432,13 @@ if [ "\${1:-}" = "-o" ] && [ "\${3:-}" = "META-INF/bin/*" ] && [ "\${4:-}" = "-d
     exit 0
 fi
 
+if [ "\${1:-}" = "-p" ]; then
+    printf '%s\n' "\${3:-}" >> "\${SIM_ROOT}/logs/unzip.log"
+    if [ -n "\${SIM_FAIL_UNZIP_ENTRY:-}" ] && [ "\${3:-}" = "\$SIM_FAIL_UNZIP_ENTRY" ]; then
+        exit 9
+    fi
+fi
+
 if [ "\${1:-}" = "-p" ] && [ -n "\${SIM_CORRUPT_ENTRY:-}" ] && [ "\${3:-}" = "\$SIM_CORRUPT_ENTRY" ]; then
     tmp_corrupt="\${SIM_ROOT}/tmp/corrupt.bin"
     "${REAL_UNZIP}" "\$@" > "\$tmp_corrupt"
@@ -483,7 +490,7 @@ run_recovery_install() {
     : > "$stderr_log"
     local rc=0
     exec 9>"$ui_log"
-    SIM_ROOT="$sim_dir" PATH="${sim_dir}/bin:${PATH}" \
+    TMPDIR="${sim_dir}/tmp" SIM_ROOT="$sim_dir" PATH="${sim_dir}/bin:${PATH}" \
         "$POSIX_SH" "$sim_script" 3 9 "$zip_path" >/dev/null 2>"$stderr_log" || rc=$?
     exec 9>&-
     return "$rc"
@@ -902,6 +909,107 @@ test_firmware_only_zip_skips_lptools() {
     assert_files_identical "${WORK_DIR}/boot.img" "${sim}/dev/block/by-name/boot_b" "boot_b flashed"
 }
 
+test_single_pass_tee_unzips_ab_once_and_cleans_tmp() {
+    local sim="${TEST_ROOT}/t_single_pass_tee"
+    create_recovery_sandbox "$sim"
+
+    run_recovery_install "$sim" "$ZIP_CRITICAL"
+
+    assert_files_identical "${WORK_DIR}/lk.img"   "${sim}/dev/block/by-name/lk_a"   "lk_a matches"
+    assert_files_identical "${WORK_DIR}/lk.img"   "${sim}/dev/block/by-name/lk_b"   "lk_b matches"
+    assert_files_identical "${WORK_DIR}/boot.img" "${sim}/dev/block/by-name/boot_a" "boot_a matches"
+    assert_files_identical "${WORK_DIR}/boot.img" "${sim}/dev/block/by-name/boot_b" "boot_b matches"
+
+    local lk_unzips boot_unzips
+    lk_unzips="$(grep -Fxc "firmware/lk.img" "${sim}/logs/unzip.log")"
+    boot_unzips="$(grep -Fxc "boot.img" "${sim}/logs/unzip.log")"
+    assert_eq "1" "$lk_unzips"   "firmware/lk.img unzipped once via tee"
+    assert_eq "1" "$boot_unzips" "boot.img unzipped once via tee"
+
+    local leftover
+    leftover="$(find "${sim}/tmp" -maxdepth 1 -name 'mkota.*')"
+    assert_eq "" "$leftover" "MKOTA_TMP directory cleaned up on EXIT"
+}
+
+test_parallel_jobs_override_and_invalid_rejected() {
+    local out_log="${TEST_ROOT}/t_jobs_invalid.log"
+    local rc=0
+    "$MKOTA_BIN" \
+        --device "Simulated Phone Pro" \
+        --firmware "SIM-badjobs" \
+        --codename "SIM6871" \
+        --jobs 0 \
+        --print-update-binary "$WORK_DIR" >"$out_log" 2>&1 || rc=$?
+    assert_eq "1" "$rc" "mkota rejected --jobs 0"
+    assert_file_contains "$out_log" "Invalid JOBS value" "invalid jobs error reported"
+
+    rc=0
+    "$MKOTA_BIN" \
+        --device "Simulated Phone Pro" \
+        --firmware "SIM-badjobs2" \
+        --codename "SIM6871" \
+        --jobs abc \
+        --print-update-binary "$WORK_DIR" >"$out_log" 2>&1 || rc=$?
+    assert_eq "1" "$rc" "mkota rejected --jobs abc"
+
+    # Build and run with explicit --jobs 1 (sequential) and --jobs 2 (parallel)
+    local j
+    for j in 1 2; do
+        "$MKOTA_BIN" \
+            --device "Simulated Phone Pro" \
+            --firmware "SIM-jobs-${j}" \
+            --codename "SIM6871" \
+            --verify all \
+            --jobs "$j" \
+            "$WORK_DIR" "${TEST_ROOT}/stage-jobs-${j}" >/dev/null 2>&1
+
+        local sim="${TEST_ROOT}/t_jobs_${j}"
+        create_recovery_sandbox "$sim"
+        run_recovery_install "$sim" "${WORK_DIR}/SIM-jobs-${j}-recovery-ab.zip"
+
+        assert_files_identical "${WORK_DIR}/lk.img"     "${sim}/dev/block/by-name/lk_b"     "lk_b matches (jobs=${j})"
+        assert_files_identical "${WORK_DIR}/boot.img"   "${sim}/dev/block/by-name/boot_b"   "boot_b matches (jobs=${j})"
+        assert_files_identical "${WORK_DIR}/system.img" "${sim}/dev/block/mapper/system_a"  "system_a matches (jobs=${j})"
+        assert_files_identical "${WORK_DIR}/tr_mi.img"  "${sim}/dev/block/mapper/tr_mi_a"   "tr_mi_a matches (jobs=${j})"
+        assert_file_contains "${sim}/logs/ui.log" "- Verified system_a (SHA-256 OK)"        "system_a verified (jobs=${j})"
+        assert_file_contains "${sim}/logs/ui.log" "- Verified tr_mi_a (SHA-256 OK)"         "tr_mi_a verified (jobs=${j})"
+    done
+}
+
+test_parallel_flash_failure_propagates_and_cleans_tmp() {
+    # 1. Unzip failure inside single-pass tee A/B flash
+    local sim1="${TEST_ROOT}/t_fail_ab_tee"
+    create_recovery_sandbox "$sim1"
+    local rc=0
+    SIM_FAIL_UNZIP_ENTRY="firmware/lk.img" \
+        run_recovery_install "$sim1" "$ZIP_CRITICAL" || rc=$?
+    assert_eq "1" "$rc" "aborted when unzip failed in tee A/B flash"
+    assert_file_contains "${sim1}/logs/ui.log" "Failed to flash firmware/lk.img" "tee unzip failure logged"
+    assert_eq "" "$(find "${sim1}/tmp" -maxdepth 1 -name 'mkota.*')" "MKOTA_TMP cleaned up after tee failure"
+
+    # 2. Unzip failure inside parallel logical partition flash
+    local sim2="${TEST_ROOT}/t_fail_zstd_par"
+    create_recovery_sandbox "$sim2"
+    rc=0
+    SIM_FAIL_UNZIP_ENTRY="tr_mi.img.zst" \
+        run_recovery_install "$sim2" "$ZIP_CRITICAL" || rc=$?
+    assert_eq "1" "$rc" "aborted when unzip failed in parallel zstd flash"
+    assert_file_contains "${sim2}/logs/ui.log" "Failed to flash compressed tr_mi.img.zst" "zstd unzip failure logged"
+    assert_eq "" "$(find "${sim2}/tmp" -maxdepth 1 -name 'mkota.*')" "MKOTA_TMP cleaned up after zstd failure"
+}
+
+test_full_super_skips_redundant_clear_with_lpdump() {
+    local sim="${TEST_ROOT}/t_fullsuper_no_dup_clear"
+    create_recovery_sandbox "$sim"
+
+    run_recovery_install "$sim" "$ZIP_FULL_SUPER"
+
+    local remove_count
+    remove_count="$(grep -Fxc "remove system_a" "${sim}/logs/lptools.log")"
+    assert_eq "1" "$remove_count" "system_a removed only once in --full-super when lpdump is available"
+    assert_files_identical "${WORK_DIR}/system.img" "${sim}/dev/block/mapper/system_a" "system_a flashed"
+}
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -935,6 +1043,10 @@ main() {
     run_test test_preflight_fallback_without_lpdump
     run_test test_lptools_create_failure_leaves_firmware_untouched
     run_test test_firmware_only_zip_skips_lptools
+    run_test test_single_pass_tee_unzips_ab_once_and_cleans_tmp
+    run_test test_parallel_jobs_override_and_invalid_rejected
+    run_test test_parallel_flash_failure_propagates_and_cleans_tmp
+    run_test test_full_super_skips_redundant_clear_with_lpdump
 
     printf '\nSummary: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
     (( FAIL_COUNT == 0 ))
