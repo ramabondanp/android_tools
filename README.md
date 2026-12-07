@@ -140,6 +140,7 @@ mkota /path/to/images /tmp/mkota
 Additional `mkota` options:
 
 - Control post-flash verification with `--verify critical|all|none` (default: `critical`, or via `MKOTA_VERIFY`).
+- Control on-device parallel flash/verify concurrency with `--jobs <N|auto>` (default: `auto`, or via `MKOTA_JOBS` / `JOBS`).
 - Pass `--full-super` (or `MKOTA_FULL_SUPER=1` / `FULL_SUPER=1`) for full ROM ZIPs to automatically wipe all existing/custom logical partitions in `super` before creating the new layout.
 - Point to a custom config file with `--config /path/to/mkota.conf` (or `MKOTA_CONFIG`).
 - Preview the generated recovery installer without building a ZIP (using your config file, env vars, or CLI flags):

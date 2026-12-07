@@ -89,6 +89,7 @@ Only the `.img` files present in `work_dir` are packaged and flashed. You can bu
 | `CODENAME` | Device codename verified against `ro.product.device` / `ro.build.product` / `ro.product.name` before flashing | `"X6871"` |
 | `VERIFY` *(optional)* | Post-flash verification mode: `critical` (default), `all`, or `none` | `"critical"` |
 | `FULL_SUPER` *(optional)* | Set to `1` (or pass `--full-super`) for full ROM packages: wipes all existing logical partitions in `super` (including custom/leftover ones) with zero extra prompts | `1` |
+| `JOBS` *(optional)* | Parallel on-device flash/verify workers: `auto` (default: half of device CPUs, capped at 4) or a positive integer (`1` for sequential) | `"auto"` |
 
 You can provide these in any of three ways (precedence from highest to lowest: **CLI flags > `MKOTA_*` environment variables > config file**):
 
@@ -151,6 +152,17 @@ mkota --full-super ~/rom-work /tmp/mkota
 ```
 
 In `--full-super` mode, recovery flashing stays completely unattended (no extra prompts): all existing logical partitions inside `super` (including leftover/custom partitions from previous ROMs) are cleared automatically before creating the new layout.
+
+#### Parallel flashing & verification (`--jobs`)
+
+By default, `update-binary` flashes and verifies partitions in parallel (largest images first) using a bounded worker pool, and writes A/B firmware/boot partitions to `_a` and `_b` in a single `unzip` pass via `tee`. You can control concurrency via `--jobs <N|auto>`, `MKOTA_JOBS`, or `JOBS` in `mkota.conf`:
+
+- `auto` *(default)*: uses half of the device's CPU count from `/proc/cpuinfo`, clamped to `1..4` (e.g., `4` workers on an 8-core phone, `2` on a 4-core phone).
+- `<N>` (e.g. `--jobs 1` for strictly sequential flashing, or `--jobs 4`): pins the exact worker count.
+
+```bash
+mkota --jobs 4 ~/rom-work /tmp/mkota
+```
 
 #### Bundled ARM64 recovery tools
 
@@ -240,10 +252,10 @@ flowchart TD
     CreateLP --> FlashFW
 
     subgraph FlashVerify ["3. Flashing & Post-Flash Verification"]
-        FlashFW["Flash firmware/*.img to _a and _b"] --> FlashSys["Flash boot/system/*.img to _a and _b"]
-        FlashSys --> FlashLogical["Stream *.img.zst to /dev/block/mapper/*$SLOT + remap"]
-        FlashLogical --> Verify["Post-flash verification (--verify: critical / all / none)"]
-        Verify --> Cleanup["sync + EXIT trap cleanup (/tmp/META-INF/*)"]
+        FlashFW["Parallel flash firmware/*.img to _a and _b (single-pass tee)"] --> FlashSys["Parallel flash boot/system/*.img to _a and _b (single-pass tee)"]
+        FlashSys --> FlashLogical["Parallel stream *.img.zst to /dev/block/mapper/*$SLOT + remap"]
+        FlashLogical --> Verify["Parallel post-flash verification (--verify: critical / all / none)"]
+        Verify --> Cleanup["sync + EXIT trap cleanup (/tmp/META-INF/*, temp dir)"]
     end
 
     Cleanup --> Done(["Install Complete"])
@@ -254,9 +266,9 @@ flowchart TD
 3. **Read-only pre-flight checks** *(before any device write)*:
    - Verifies all target A/B physical block devices (`_a` and `_b`) exist.
    - When logical partitions are included, validates LP metadata (`lptools free`), compares dynamic LP `super` size vs raw `/dev/block/by-name/super` and package size (warns if shrunk but fits, aborts before any writes if unfit), checks free space (accounting for `--full-super` clean wipe vs partial preservation), and flags `lptools unlimited-group` if the active group cap is tight.
-4. **Logical partition allocation** *(when logical partitions are included — before flashing firmware/boot)*: Unmounts logical partitions, runs `lptools clear-cow` (plus optional `lptools unlimited-group`), clears all existing logical partitions (`--full-super`) or only target partitions (default), creates full-size partitions on `$SLOT`, and creates 0-byte placeholders on `$OTHER_SLOT`.
-5. **Firmware, boot & logical partition flashing**: Flashes `firmware/*.img` and boot/system images to both `_a` and `_b`, streams zstd-compressed logical partitions to `/dev/block/mapper/<partition>$SLOT`, and remaps `$SLOT`.
-6. **Post-flash verification & cleanup**: Verifies flashed partitions according to `--verify`, runs `sync`, and removes `/tmp/META-INF/zstd` and `/tmp/META-INF/bin` via an `EXIT` trap.
+4. **Logical partition allocation** *(when logical partitions are included — before flashing firmware/boot)*: Unmounts logical partitions, runs `lptools clear-cow` (plus optional `lptools unlimited-group`), clears all existing logical partitions (`--full-super`, skipping redundant per-target clears when `lpdump` provided the full list) or only target partitions (default), creates full-size partitions on `$SLOT`, and creates 0-byte placeholders on `$OTHER_SLOT`.
+5. **Firmware, boot & logical partition flashing**: Flashes `firmware/*.img` and boot/system images to both `_a` and `_b` in parallel using single-pass `tee` (falling back to 2-pass if `tee` is unavailable), streams zstd-compressed logical partitions in parallel (largest first, controlled by `--jobs`) to `/dev/block/mapper/<partition>$SLOT`, and remaps `$SLOT`.
+6. **Post-flash verification & cleanup**: Verifies flashed partitions in parallel according to `--verify`, runs `sync`, and removes `/tmp/META-INF/zstd`, `/tmp/META-INF/bin`, and temporary worker directories via an `EXIT` trap.
 
 ---
 
